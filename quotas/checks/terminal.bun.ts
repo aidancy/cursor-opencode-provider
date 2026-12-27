@@ -20,7 +20,7 @@ function serve(list=()=>dialog, extra:any={}){
  const methods={
   view:async()=>{calls.push("view");return {boot:"test",seq:1,...extra.view}},
   accounts:async input=>{calls.push("accounts");return list(input)},
-  edit:async input=>{edits.push(input);return {ok:true,name:input.name}},
+  edit:async input=>{edits.push(input);return extra.edit?.(input) ?? {ok:true,name:input.name}},
   events:{on:(event,fn)=>{listeners.set(event,fn);return ()=>listeners.delete(event)}},
   signIn:extra.signIn,remove:extra.remove,select:extra.select,
  }
@@ -269,4 +269,59 @@ test("terminal local removal stays on the bound OpenCode client",async()=>{
     expect(t.toasts.at(-1).message).toBe("Removed Example from this server")
     expect(t.dialog().options.length).toBe(0)
   }finally{t.stop()}
+})
+
+test("a delayed Copilot response cannot replace an open Grok Build picker", async () => {
+  process.env.LC_ALL = "en_US"
+  const pending = Promise.withResolvers()
+  const t = serve(({provider}) => provider === "copilot" ? pending.promise : {...dialog,provider})
+  try {
+    t.cmd("quota-copilot").run()
+    t.cmd("quota-cursor").run()
+    await tick()
+    const latest = t.dialog()
+    expect(latest.title).toBe("Grok Build accounts")
+    pending.resolve(dialog)
+    await tick()
+    expect(t.dialog()).toBe(latest)
+  } finally {t.stop()}
+})
+
+test("after disposal a pending account request must not open a terminal picker", async () => {
+  const pending = Promise.withResolvers()
+  const t = serve(() => pending.promise)
+  t.cmd("quota-copilot").run()
+  t.stop()
+  pending.resolve(dialog)
+  await tick()
+  expect(t.dialog()).toBeUndefined()
+})
+
+test("a rename prompt cannot restore the wrong terminal picker or send an edit after switching providers", async () => {
+  process.env.LC_ALL = "en_US"
+  const pending = Promise.withResolvers()
+  const t = serve(({provider})=>({...dialog,provider}), {dialog:{prompt:()=>pending.promise}})
+  try {
+    t.cmd("quota-copilot").run()
+    await tick()
+    t.dialog().actions.find(action=>action.bind==="ctrl+e").onTrigger("1")
+    t.cmd("quota-cursor").run()
+    await tick()
+    pending.resolve("New name")
+    await tick()
+    expect(t.edits).toHaveLength(0)
+    expect(t.dialog().title).toBe("Grok Build accounts")
+  } finally { t.stop() }
+})
+
+test("the terminal reuses a confirmed list after editing instead of polling it again", async () => {
+  const t = serve(undefined, {edit:({name})=>({ok:true,name,list:{...dialog,version:2,rows:[{id:"1", name}]}})})
+  try {
+    t.cmd("quota-copilot").run()
+    await tick()
+    t.dialog().actions.find(action=>action.bind==="ctrl+e").onTrigger("1")
+    await tick()
+    expect(t.calls).toEqual(["view","accounts"])
+    expect(t.dialog().options[0].title).toBe("New name")
+  } finally { t.stop() }
 })

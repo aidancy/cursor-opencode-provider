@@ -220,4 +220,21 @@ async function run(flow, host) {
   finally { await cancel(flow) }
 }
 
-export { methods, run, cancel, progress, issue, scopeNote }
+function selectionNotice(provider, result, tr) {
+  const title = result.changed
+    ? tr(`已切换到 ${result.name}`, `Switched to ${result.name}`)
+    : tr(`已经在用 ${result.name}`, `Already using ${result.name}`)
+  const notes = [result.unread && tr("它的额度还没读到", "Quota is still loading."),
+    scopeNote(provider, result.shared === false ? {scope:"local"} : result, tr)]
+  return [title, notes.filter(Boolean).join(tr("，", " "))]
+}
+
+function editNotice(provider, action, row, result, tr) {
+  const title = action === "gmid" ? tr(`已更新 ${row.name} 的 GMID`, `GMID updated for ${row.name}`)
+    : action === "rename" ? tr(`已改名为 ${result.name}`, `Renamed to ${result.name}`)
+    : result.paused ? tr(`${result.name} 已暂停查询`, `Checks paused for ${result.name}`)
+    : tr(`${result.name} 已恢复查询`, `Checks resumed for ${result.name}`)
+  return [title, scopeNote(provider, result, tr)]
+}
+
+export { methods, run, cancel, progress, issue, scopeNote, selectionNotice, editNotice }

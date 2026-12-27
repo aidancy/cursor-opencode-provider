@@ -343,7 +343,7 @@ Open the panel and select Grok Build, GitHub Copilot or ChatGPT. Pick a saved lo
 | `/quota-names` | Toggle account labels |
 | `/quota-language auto`, `en`, `zh` | Choose the interface language |
 
-Clients using `./rpc` can subscribe to `quota` events or call `view({inspect: true})` to inspect a running server without subscribing or requesting balances. While the panel is open, it refreshes readings independently. Switching one login refreshes its card even when another service is slow. A failed reading can be retried without signing out.
+Clients using `./rpc` can subscribe to `quota` events or call `view({inspect: true})` to inspect a running server without subscribing or requesting balances. While the panel is open, it refreshes readings independently. Switching one login refreshes only its card, even when another service is slow. Opening a different provider's list dismisses pending edits that you have not confirmed. A failed reading can be retried without signing out.
 
 ### Optional Desktop widget
 

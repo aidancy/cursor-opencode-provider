@@ -7,7 +7,7 @@ const style = require("./style")
 const accounts = require("./accounts")
 const actions = require("./actions")
 const login = require("./signin")
-const { snapshots } = require("./snapshot")
+const { snapshots, channel } = require("./snapshot")
 
 // Clients call `view` this often so the server knows someone is watching.
 const KEEPALIVE_S = 120
@@ -22,8 +22,9 @@ module.exports = plugin.defineWindow((ctx) => {
   const Menu = ctx.GetService("Menu")
   const Toast = ctx.GetService("Toast")
   const System = ctx.GetService("System")
-  const changed = ctx.CreateSignal()
-  const clock = snapshots(() => System.Now(), (ms, fn) => task.delay(ms / 1000, fn), () => changed.Fire())
+  // Picker activity must not invalidate the sidebar.
+  const panel = ctx.CreateSignal(), changed = ctx.CreateSignal()
+  const clock = snapshots(() => System.Now(), (ms, fn) => task.delay(ms / 1000, fn), () => panel.Fire())
   const open = Store.Value("open", true)
   const names = Store.Value("show-names", false)
   const App = ctx.GetService("App")
@@ -38,22 +39,21 @@ module.exports = plugin.defineWindow((ctx) => {
     data && (data[field + tr("Zh", "En")] || data[field]) || ""
   let rawView = null
   let failed = false
-  const lists = {}
   // Providers whose last list request failed. The rows already shown stay.
   const unread = new Set()
-  // Row ID → { name } while its change is being saved.
+  // Row handles are scoped to one provider and one hub boot.
   const saving = new Map()
-  let dialogProvider = null
+  let dialogProvider = null, picker = 0
   let signIn = null
   const localizedList = provider => {
-    const raw = lists[provider] || { provider, rows: [], loading: !unread.has(provider), version: 0 }
-    const current = raw[locale()] || raw
+    const raw = stream.getList(provider) || { provider, rows: [], loading: !unread.has(provider), version: 0 }
+    const current = raw[locale()] || raw, pending = saving.get(provider)
     return {
       ...current,
       error: translated(current, "error") || (unread.has(provider) ? tr("读不了账号列表", "Could not load accounts") : ""),
       notice: translated(current, "notice"),
-      saving: (current.rows || []).some(row => saving.has(row.id)),
-      rows: (current.rows || []).map(row => ({ ...row, ...row[locale()], ...saving.get(row.id) })),
+      saving: Boolean(pending),
+      rows: (current.rows || []).map(row => ({ ...row, ...row[locale()], ...(pending?.id === row.id && pending?.fields) })),
     }
   }
 
@@ -62,7 +62,8 @@ module.exports = plugin.defineWindow((ctx) => {
     signIn = null
     if (old) task.spawn(() => login.cancel(old))
   }
-  ctx.Disposing?.Connect(() => { clock.dispose(); stopSignIn() })
+  let disposed = false
+  ctx.Disposing?.Connect(() => { disposed = true; stream.dispose(); clock.dispose(); stopSignIn() })
 
   // A host can title the Cursor card differently. Use the name on the card.
   const nameOf = provider => SIGN_IN[provider].name ||
@@ -75,75 +76,60 @@ module.exports = plugin.defineWindow((ctx) => {
     const data = event && event.data
     return data && data.boot ? data : data && data.data
   }
-  // A restarted service starts its sequence again; a late answer must not undo a newer push.
-  const acceptView = (next) => {
-    if (!next || typeof next !== "object" || !next.boot) return
-    if (rawView && rawView.boot === next.boot && next.seq < rawView.seq) return
-    if (rawView && rawView.boot !== next.boot) {
-      for (const key of Object.keys(lists)) delete lists[key]
-      // A quota hub reload need not invalidate the host's OAuth attempt.
-      if (!signIn?.server || signIn.server !== Servers.Current()) {
-        stopSignIn()
-        // Row handles belong to one service run. Ask the new one for the open list.
-        const provider = dialogProvider
-        if (provider && Dialog.IsOpen("accounts")) task.spawn(() => loadList(provider))
-      }
-    }
-    rawView = next
-    clock.watch(next)
-    failed = false
-    changed.Fire()
-  }
-  const acceptList = (next) => {
-    if (!next || !next.provider || !next.boot) return
-    if (rawView && next.boot !== rawView.boot) return
-    const old = lists[next.provider]
-    if (old && old.boot === next.boot && next.version < old.version) return
-    lists[next.provider] = next
-    unread.delete(next.provider)
-    changed.Fire()
-  }
   // A change can wait for a configuration sync, longer than an ordinary read.
   const call = async (method, input = {}, options) => {
     const res = await Server.RpcAsync("quota", method, input, options)
     if (!res.ok) throw new Error(res.error || tr("额度服务未就绪", "Quota service unavailable"))
     return unwrap(res.json) || {}
   }
-  const loadView = async (method = "view") => {
-    const before = rawView
-    try {
-      const next = await call(method)
-      if (before !== rawView && rawView.boot !== next.boot) return
-      acceptView(next)
-    } catch {
-      if (before !== rawView) return
-      failed = true
-      changed.Fire()
-    }
-  }
-  const loadList = async (provider, force = false) => {
-    try {
-      const list = await call("accounts", { provider, force })
-      if (list.ok === false) throw new Error()
-      acceptList(list)
-    } catch {
+  const stream = channel({
+    read: method => call(method),
+    view(next, restart) {
+      rawView = next
+      clock.watch(next)
+      failed = false
+      if (restart) {
+        unread.clear()
+        saving.clear()
+        picker++
+        // A quota hub reload need not invalidate the host's OAuth attempt.
+        if (!signIn?.server || signIn.server !== Servers.Current()) {
+          stopSignIn()
+          const provider = dialogProvider
+          if (provider && Dialog.IsOpen("accounts")) task.spawn(() => loadList(provider))
+        }
+      }
+      panel.Fire()
+      if (dialogProvider) changed.Fire()
+    },
+    list(next) {
+      unread.delete(next.provider)
+      if (dialogProvider === next.provider) changed.Fire()
+    },
+    offline() { failed = true; panel.Fire() },
+  })
+  const { acceptList, loadView } = stream
+  const loadList = (provider, force = false) =>
+    stream.loadList(provider, () => call("accounts", { provider, force }), () => {
       unread.add(provider)
-      changed.Fire()
-    }
-  }
+      if (dialogProvider === provider) changed.Fire()
+    })
 
-  Server.OnEvent("rpc.quota.updated").Connect((event) => acceptView(payload(event)))
+  Server.OnEvent("rpc.quota.updated").Connect((event) => stream.acceptView(payload(event)))
   Server.OnEvent("rpc.quota.accounts").Connect((event) => acceptList(payload(event)))
   Server.Connected.Connect((up) => {
-    if (!up) return
-    task.spawn(async()=>{
+    if (!up || disposed) return
+    const shown = picker
+    task.spawn(async () => {
       await loadView()
-      if(dialogProvider && !signIn && Dialog.IsOpen('accounts')) await loadList(dialogProvider)
+      // A hub restart or a new picker has already scheduled its own read.
+      if (picker === shown && dialogProvider && !signIn && Dialog.IsOpen("accounts")) await loadList(dialogProvider)
     })
   })
   task.spawn(() => loadView())
   const keepalive = () => {
     task.delay(KEEPALIVE_S, () => {
+      if (disposed) return
       task.spawn(() => loadView())
       keepalive()
     })
@@ -158,6 +144,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   // Show the last known rows at once; the server checks every handle again on use.
   function showAccounts(provider) {
+    picker++
     stopSignIn()
     unread.delete(provider)
     openDialog(provider)
@@ -191,7 +178,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function addAccount(provider, target) {
-    if ((signIn && !signIn.error) || lists[provider]?.busy || saving.size || rawView?.accountSignIn === false) return
+    if ((signIn && !signIn.error) || stream.getList(provider)?.busy || saving.has(provider) || rawView?.accountSignIn === false) return
     if (target && (!target.canRelogin || !rawView?.accountSignIn)) return
     const method = SIGN_IN[provider]
     const server = Servers.Current()
@@ -236,8 +223,8 @@ module.exports = plugin.defineWindow((ctx) => {
     else Toast.Success(title)
   }
 
-  async function select(row) {
-    const provider = dialogProvider
+  async function select(provider, row) {
+    const shown = picker
     if(row.available===false)return Toast.Error(tr('登录信息尚未接收完成','Sign-in is still being received'),
       tr('账号资料已到达，完整登录接收后才可以选用。','Account details arrived. Wait for the complete sign-in before selecting it.'))
     if (row.canRelogin && row.needsSignIn) return addAccount(provider, row)
@@ -248,23 +235,18 @@ module.exports = plugin.defineWindow((ctx) => {
     try { result = await call("select", { provider, id: row.id }, { timeout: CHANGE_TIMEOUT_S }) }
     catch { result = { ok: false } }
     progress.Dismiss()
+    if (disposed || shown !== picker) return
     if (!result.ok) { Toast.Error(tr("没有切换", "Account unchanged"), translated(result, "error") || tr("切换失败", "Could not switch accounts")); return }
-    const notes = []
-    if (result.unread) notes.push(tr("它的额度还没读到", "Quota is still loading."))
-    const note = login.scopeNote(provider, result.shared === false ? {scope:"local"} : result, tr)
-    if (note) notes.push(note)
-    Toast.Success(result.changed
-      ? tr(`已切换到 ${result.name}`, `Switched to ${result.name}`)
-      : tr(`已经在用 ${result.name}`, `Already using ${result.name}`), notes.join(tr("，", " ")))
+    Toast.Success(...login.selectionNotice(provider, result, tr))
     closeAccounts(provider)
   }
 
   async function remove(provider,row,position) {
-    const server = Servers.Current(), boot = rawView?.boot
-    const current = () => Servers.Current() === server && Server.CanWrite() && Server.IsLive() && rawView?.boot === boot
-    if (!current() || signIn || saving.size || dialogProvider !== provider) return
+    const server = Servers.Current(), shown = picker
+    const current = () => !disposed && picker === shown && Servers.Current() === server && Server.CanWrite() && Server.IsLive()
+    if (!current() || signIn || saving.has(provider) || dialogProvider !== provider) return
     const options = { server, directory: ctx.GetService("Composer").Directory() || undefined, timeout: 30 }
-    saving.set(row.id,{})
+    saving.set(provider,row)
     try {
       const result = await actions.remove({provider,row,tr,current,update:acceptList,
         confirm:(title,body,confirmLabel)=>Dialog.ConfirmAsync({title,body,confirmLabel,cancelLabel:tr("取消","Cancel"),destructive:true}),
@@ -286,44 +268,37 @@ module.exports = plugin.defineWindow((ctx) => {
         : tr(`已提交从所有电脑删除 ${row.name}`,`Removal of ${row.name} submitted for all devices`))
     } catch { Toast.Error(actions.removalError("UNAVAILABLE",tr)) }
     finally {
-      saving.delete(row.id)
+      if (saving.get(provider) === row) saving.delete(provider)
       if (current() && (!dialogProvider || dialogProvider === provider)) openDialog(provider)
-      changed.Fire()
     }
   }
 
-  async function edit(row, action) {
-    const provider = dialogProvider
-    if (saving.has(row.id)) return
+  async function edit(provider, row, action) {
+    if (saving.has(provider)) return
+    const shown = picker, server = Servers.Current()
     let name
     if (action === "rename" || action === 'gmid') {
-      const current = action === 'gmid' ? row.secondaryLabel || '' : row.name
-      const entered = await Dialog.PromptAsync({ title: action === 'gmid' ? tr('修改 GMID','Edit GMID') : tr("改名", "Rename"),
-        body: [row.name, row.secondaryLabel].filter(Boolean).join(" · "), initial:current, confirmLabel: tr("保存", "Save") })
-      // The prompt can replace this plugin's dialog. Put the same list back before
-      // saving, so the row never leaves the screen while the server works.
+      name = await actions.editName(row, action, tr, ({title, description, value}) =>
+        Dialog.PromptAsync({title, body:description, initial:value, confirmLabel:tr("保存", "Save")}))
+      if (disposed || picker !== shown || Servers.Current() !== server) return
       openDialog(provider)
-      if (entered == null) return
-      name = entered.trim()
-      if ((!name && action === 'rename') || name === current) return
+      if (name == null) return
     }
-    saving.set(row.id, action === 'rename' ? {name} : action === 'gmid' ? {secondaryLabel:name} : {})
+    const pending = {id: row.id, fields: action === 'rename' ? {name} : action === 'gmid' ? {secondaryLabel:name} : {}}
+    saving.set(provider, pending)
     changed.Fire()
     let result
     try { result = await call("edit", { provider, id: row.id, action, name }, { timeout: CHANGE_TIMEOUT_S }) }
     catch { result = { ok: false } }
+    if (disposed || saving.get(provider) !== pending) return
     // Show the confirmed list before dropping the pending name, also after a failure.
-    if (result.ok && result.list) acceptList(result.list)
+    if (result.ok && result.list?.provider === provider) acceptList(result.list)
     else await loadList(provider)
-    saving.delete(row.id)
-    changed.Fire()
-    if (result.ok) {
-      Toast.Success(action === 'gmid' ? tr(`已更新 ${row.name} 的 GMID`, `GMID updated for ${row.name}`) : action === "rename"
-        ? tr(`已改名为 ${result.name}`, `Renamed to ${result.name}`)
-        : result.paused
-          ? tr(`${result.name} 已暂停查询`, `Checks paused for ${result.name}`)
-          : tr(`${result.name} 已恢复查询`, `Checks resumed for ${result.name}`), login.scopeNote(provider,result,tr))
-    } else Toast.Error(tr("没有修改", "No changes made"), translated(result, "error") || tr("修改失败", "Could not update account"))
+    if (disposed || saving.get(provider) !== pending) return
+    saving.delete(provider)
+    if (dialogProvider === provider) changed.Fire()
+    if (result.ok) Toast.Success(...login.editNotice(provider, action, row, result, tr))
+    else Toast.Error(tr("没有修改", "No changes made"), translated(result, "error") || tr("修改失败", "Could not update account"))
   }
 
   ctx.AddDialog({
@@ -336,7 +311,8 @@ module.exports = plugin.defineWindow((ctx) => {
     render: (_, props) => {
       const provider = (props.data && props.data.provider) || dialogProvider
       changed.Version()
-      const list = localizedList(provider)
+      const list = localizedList(provider), shown = picker
+      const current = () => !disposed && picker === shown && provider === dialogProvider
       return accounts.render(list, {
         tr,
         signIn,
@@ -351,13 +327,13 @@ module.exports = plugin.defineWindow((ctx) => {
         copySignIn,
         now: () => System.Now(),
         busy: list.busy || list.saving,
-        Menu,
-        select,
-        edit,
+        Menu, current,
+        select: row => current() && select(provider, row),
+        edit: (row, action) => edit(provider, row, action),
         refresh: () => task.spawn(() => loadList(provider, true)),
       })
     },
-    onDismiss: () => { stopSignIn(); dialogProvider = null; changed.Fire() },
+    onDismiss: () => { stopSignIn(); dialogProvider = null },
   })
 
   // Desktop command labels are strings. Re-register only on a language change.
@@ -367,37 +343,24 @@ module.exports = plugin.defineWindow((ctx) => {
     if (commandLocale === locale()) return
     commandLocale = locale()
     for (const cmd of commands) cmd?.Withdraw()
-    const group = tr("额度", "Quota")
-    const command = (id, title, name, run) => ctx.AddCommand({ id, title, group, slash: { name }, run })
-    commands = [
-      command("refresh", tr("刷新额度", "Refresh quota"), "quota", () => task.spawn(() => loadView("refresh"))),
-      command("copilot", tr("Copilot 账号与额度", "Copilot accounts and quota"), "quota-copilot", () => showAccounts("copilot")),
-      command("cursor", tr("Grok Build 账号与额度", "Grok Build accounts and quota"), "quota-cursor", () => showAccounts("cursor")),
-      command("openai", tr("ChatGPT 账号与额度", "ChatGPT accounts and quota"), "quota-openai", () => showAccounts("openai")),
-      command("names", tr("显示或隐藏额度账号名", "Toggle account names"), "quota-names", () => names.Set(!names.Get())),
-      ctx.AddCommand({
-        id: "language",
-        title: tr("切换额度面板语言", "Change quota language"),
-        group,
-        slash: { name: "quota-language", arguments: true },
-        run: input => {
-          const current = language.Get()
-          const requested = typeof input === "string" ? input.trim().toLowerCase() : ""
-          const next = requested || (current === "en" ? "zh" : current === "zh" ? "auto" : "en")
-          if (!["auto", "zh", "en"].includes(next)) {
-            Toast.Error(tr("请选择语言", "Choose a language"), "/quota-language en | zh | auto")
-            return
-          }
-          language.Set(next)
-          updateLanguage()
-          Toast.Success(next === "auto" ? tr("额度面板跟随系统语言", "Quota language set to automatic")
-            : tr("额度面板语言已切换为中文", "Quota language set to English"))
-        },
-      }),
-    ]
+    const spec = actions.commands(tr, {
+      show: showAccounts,
+      refresh: () => task.spawn(() => loadView("refresh")),
+      names: () => names.Set(!names.Get()),
+      language(input) {
+        const next = actions.nextLanguage(input, language.Get())
+        if (!next) return Toast.Error(tr("请选择语言", "Choose a language"), "/quota-language en | zh | auto")
+        language.Set(next)
+        updateLanguage()
+        Toast.Success(next === "auto" ? tr("额度面板跟随系统语言", "Quota language set to automatic")
+          : tr("额度面板语言已切换为中文", "Quota language set to English"))
+      },
+    })
+    commands = [...spec.primary, spec.language].map(cmd => ctx.AddCommand(cmd))
   }
   function updateLanguage() {
     registerCommands()
+    panel.Fire()
     changed.Fire()
   }
   language.Changed?.Connect(updateLanguage)
@@ -479,7 +442,7 @@ module.exports = plugin.defineWindow((ctx) => {
     id: "quota",
     at: "sidebar.section",
     render: () => {
-      changed.Version()
+      panel.Version()
       open.Version()
       names.Version()
       const isOpen = open.Get() !== false

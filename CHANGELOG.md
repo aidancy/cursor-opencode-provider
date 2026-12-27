@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-27
+
+### Fixed
+
+- Opening an account list no longer redraws the Desktop sidebar. Switching providers discards late dialog actions, and a failed quota check no longer interrupts independent readings.
+- Closing an old location twice or failing to register a new one no longer interrupts the quota panel in other locations.
+- Read-only balance cards no longer accept account changes.
+
 ### Removed
 
 - Removed `nativeMedia.strictNative` and the text scanner that mistook filenames in compacted tool output for new video requests. Existing settings are ignored. Set `originalImages` explicitly to keep original image bytes.
