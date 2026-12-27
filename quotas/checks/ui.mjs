@@ -95,7 +95,7 @@ const byKey = (node, key) => nodes(node).find(item => item.props.key === key);
 
 async function desktop(snapshot = view(readings), fixture = {}) {
   let event, accountEvent, connected, slot, version = 0, languageChanged, locale = "en";
-  let dialog, opened, dispose;
+  let dialog, opened, dispose, drawing = false, panelUpdates = 0;
   const store = new Map();
   const commands = new Map();
   let reply = () => ({ ok: true, json: { output: snapshot } });
@@ -149,15 +149,24 @@ async function desktop(snapshot = view(readings), fixture = {}) {
       commands.set(value.slash.name, value);
       return { Withdraw: () => { commands.delete(value.slash.name); } };
     },
-    CreateSignal: () => ({ Version: () => version, Fire: () => { version++ } }),
+    CreateSignal() {
+      let observedByPanel = false;
+      return {
+        Version() { if (drawing) observedByPanel = true; return version; },
+        Fire() { version++; if (observedByPanel) panelUpdates++; },
+      };
+    },
   });
   await tick();
   assert.equal(slot.at, "sidebar.section");
   assert.ok(commands.has("quota"));
   const frame = { Memo: (_key, _version, render) => render() };
-  const render = () => slot.render(frame);
+  const render = () => {
+    drawing = true;
+    try { return slot.render(frame); } finally { drawing = false; }
+  };
   return {
-    render, calls, requests, links, copies, notices, dispose,
+    render, calls, requests, links, copies, notices, dispose, panelUpdates: () => panelUpdates,
     dialog: () => opened && dialog.render(frame, { data: opened }),
     dismiss: services.Dialog.Close,
     cards: () => Array.from(render().children).filter(c => c.props.key?.startsWith("quota-card-")),
@@ -1030,4 +1039,101 @@ test("Desktop confirms a local ChatGPT removal against its own server and checks
   assert.deepEqual(host.requests.map(r => r[0]), ["GET", "DELETE", "GET"]);
   assert.match(JSON.stringify(host.notices), /Removed Example from this server/);
   assert.doesNotMatch(JSON.stringify([host.dialog(), host.notices]), /fixture_id|Native|all devices/);
+});
+
+test("Desktop rejects delayed pushes from a retired boot without clearing another provider", async () => {
+  const host = await desktop();
+  const current = view({ ...readings, copilot: disconnected }, 1, "second");
+  host.send(current);
+  host.send(view({ ...readings, cursor: disconnected }, 90, "a"));
+  assert.deepEqual(host.cards().map(c => c.props.key), ["quota-card-cursor", "quota-card-openai"]);
+  host.send(view(readings, 2, "second"));
+  assert.equal(host.cards().length, 3);
+});
+
+test("a disposed Desktop window cannot restart polling or react to a reconnect", async () => {
+  const timers = [];
+  const host = await desktop(view(readings), {delay: (seconds, fn) => timers.push(fn)});
+  host.dispose();
+  timers.shift()();
+  host.reconnect();
+  await tick();
+  assert.equal(timers.length, 0);
+  assert.deepEqual(host.calls, [["quota","view"]]);
+});
+
+test("an older failed list read cannot mark a newer account snapshot unavailable", async () => {
+  const host = await desktop();
+  const pending = Promise.withResolvers();
+  host.respond(() => pending.promise);
+  byKey(host.render(), "quota-copilot-list").props.onPress();
+  await tick();
+  host.sendAccounts({boot:"a", provider:"copilot", rows:[{id:"r", name:"Latest", percentText:"82%"}], version:3});
+  pending.resolve({ok:false});
+  await tick();
+  assert.match(JSON.stringify(host.dialog()), /Latest/);
+  assert.doesNotMatch(JSON.stringify(host.dialog()), /Could not load accounts/);
+});
+
+for (const interruption of ["menu", "prompt", "save"]) test("a late Copilot "+interruption+" cannot modify an open Grok Build picker", async () => {
+  const pending = Promise.withResolvers(), edits = [];
+  const host = await desktop(view(readings), {
+    choose: () => interruption === "menu" ? pending.promise : "rename",
+    prompt: () => interruption === "prompt" ? pending.promise : "Renamed",
+  });
+  host.respond((method, input) => {
+    if (method === "edit") { edits.push(input.provider); return pending.promise; }
+    return rpc({boot:"a",provider:input.provider,version:1,
+      rows:[{id:"overlapping",name:input.provider+" login",canRename:true,percentText:"77%"}]});
+  });
+  byKey(host.render(), "quota-copilot-list").props.onPress();
+  await tick();
+  const editing = byKey(host.dialog(), "quota-account-overlapping").props.onContextMenu({x:1,y:1});
+  await tick();
+  byKey(host.render(), "quota-cursor-list").props.onPress();
+  await tick();
+  const before = JSON.stringify(host.dialog());
+  pending.resolve(interruption === "menu" ? "rename" : interruption === "prompt" ? "Renamed" : rpc({ok:true,name:"Renamed"}));
+  await editing;
+  assert.deepEqual(edits, interruption === "save" ? ["copilot"] : []);
+  assert.match(before, /cursor login/);
+  assert.doesNotMatch(before, /Saving|Renamed/);
+  assert.match(JSON.stringify(host.dialog()), /cursor login/);
+});
+
+test("a hub restart during reconnect reloads only the open provider, exactly once", async () => {
+  const host = await desktop();
+  let boot = "a";
+  const reads = [];
+  host.respond((method, input) => {
+    if (method === "view") return rpc(view(readings, 1, boot));
+    reads.push(input.provider);
+    return rpc({provider:input.provider, boot, version:1, rows:[{id:"row", name:boot+" login"}]});
+  });
+  byKey(host.render(), "quota-copilot-list").props.onPress();
+  await tick();
+  reads.length = 0;
+  boot = "second";
+  host.reconnect();
+  await tick();
+  assert.deepEqual(reads, ["copilot"]);
+  assert.match(JSON.stringify(host.dialog()), /second login/);
+  reads.length = 0;
+  host.reconnect();
+  await tick();
+  assert.deepEqual(reads, ["copilot"]);
+});
+
+test("desktop list activity does not invalidate the sidebar, but a balance update does", async () => {
+  const host = await desktop();
+  const list = {provider:"copilot",boot:"a",version:1,rows:[]};
+  host.respond(() => rpc(list));
+  byKey(host.render(), "quota-copilot-list").props.onPress();
+  await tick();
+  host.sendAccounts({...list,version:2,rows:[{id:"login",name:"Copilot"}]});
+  assert.match(JSON.stringify(host.dialog()), /Copilot/);
+  host.dismiss();
+  assert.equal(host.panelUpdates(), 0);
+  host.send(view({...readings, copilot:disconnected},2));
+  assert.equal(host.panelUpdates(), 1);
 });

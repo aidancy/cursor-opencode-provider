@@ -82,4 +82,39 @@ async function remove({provider, row, tr, confirm, call, current, update, connec
   }
 }
 
-export { remove, removalError }
+// The clients register the same slash commands, with their own settings and dialogs.
+function commands(tr, { refresh, show, names, language, namesTitle }) {
+  const group = tr("额度", "Quota")
+  const item = (id, title, run) => ({
+    id, title, group, run,
+    slash: { name: id === "refresh" ? "quota" : "quota-" + id, ...(id === "language" ? { arguments: true } : {}) },
+  })
+  const accounts = (provider, title) =>
+    item(provider, tr(title + " 账号与额度", title + " accounts and quota"), () => show(provider))
+  return {
+    language: item("language", tr("切换额度面板语言", "Change quota language"), language),
+    primary: [
+      item("refresh", tr("刷新额度", "Refresh quota"), refresh),
+      accounts("copilot", "Copilot"), accounts("cursor", "Grok Build"), accounts("openai", "ChatGPT"),
+      item("names", namesTitle || tr("显示或隐藏额度账号名", "Toggle account names"), names),
+    ],
+  }
+}
+
+function nextLanguage(input, current) {
+  const requested = typeof input === "string" ? input.trim().toLowerCase() : ""
+  const next = requested || (current === "en" ? "zh" : current === "zh" ? "auto" : "en")
+  return ["auto", "zh", "en"].includes(next) ? next : null
+}
+
+// A blank GMID clears that label. A blank account name is not a rename.
+async function editName(row, action, tr, prompt) {
+  const gmid = action === "gmid"
+  const value = gmid ? row.secondaryLabel || "" : row.name
+  const title = gmid ? tr("修改 GMID", "Edit GMID") : tr("改名", "Rename")
+  const description = [row.name, row.secondaryLabel].filter(Boolean).join(" · ")
+  const name = (await prompt({title, description, value}))?.trim()
+  if (name !== value && (name || gmid)) return name
+}
+
+export { remove, removalError, commands, nextLanguage, editName }

@@ -4,7 +4,7 @@ import { setImmediate as immediate, setTimeout as wait } from "node:timers/promi
 import { on, EventEmitter } from "node:events";
 import plugin from "../server.js";
 import { createQuotaPlugin } from "../service.mjs";
-import { mergeReadings } from "../readings.mjs";
+import { mergeReadings, PROVIDERS } from "../readings.mjs";
 import { nextReadAt } from "../live.mjs";
 
 const tick = () => wait(0);
@@ -13,6 +13,34 @@ const copilot = access => ({ type: "oauth", access });
 const token = ["a", Buffer.from('{"sub":"example"}').toString("base64url"), "b"].join(".");
 const limits = { account_id: account, rate_limit: { primary_window: { used_percent: 30 } } };
 const premium = n => Response.json({ quota_snapshots: { premium_interactions: { percent_remaining: n } } });
+
+async function mount(profile, { emit = () => {}, events, register } = {}) {
+  let rpc;
+  const server = createQuotaPlugin({
+    display: value => value, logins: async () => ({}), makeAccounts: () => ({dispose(){}}),
+    readers: () => ({ async readActive(_, send, keys) {
+      for (const key of keys) send(key, {disconnected:true});
+    } }),
+    ...profile,
+  });
+  const stop = await server.setup({
+    rpc: { async register(_, methods) {
+      rpc = methods;
+      return register ? register() : {events:{async emit(name, view){emit(name,view);}}, async dispose(){}};
+    } },
+    session: { async hook(){return {async dispose(){}};} },
+    event: { async *subscribe({signal}) {
+      if (events) for await (const [event] of on(events, "update", {signal})) yield event;
+    } },
+  });
+  return {rpc, stop};
+}
+
+async function fixture(t, profile, emit, events) {
+  const {rpc, stop} = await mount(profile, {emit, events});
+  t.after(stop);
+  return rpc;
+}
 
 async function host(t, identities = []) {
   const events = new EventEmitter();
@@ -92,22 +120,15 @@ test("a fast source refreshes quietly, expires on the original deadline and cann
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now });
   const calls = [], pushes = [];
   const waitForEnd = Promise.withResolvers();
-  let rpc;
-  const stub = createQuotaPlugin({
+  const rpc = await fixture(t, {
     id: "test.deadline", pollMs: {cursor: 15000},
-    logins: async () => ({}), makeAccounts: () => ({ dispose() {} }), display: value => value,
     readers: () => ({ async readActive(logins, deliver, keys) {
       calls.push(keys);
       if (calls.length > 2) await waitForEnd.promise;
       for (const k of keys) deliver(k, { percent: 50, percentText: k === "cursor" ? "$10.00" : "50%",
         tone: "normal", ...(k === "cursor" ? { freshUntil:now + 30000, validUntil:now + 45000, expiryError:"Expired" } : {}) });
     } }),
-  });
-  const dispose = await stub.setup({ rpc: { async register(_, handlers) {
-    rpc = handlers;
-    return {events: {async emit(name, data) { pushes.push(data); }}, async dispose() {}};
-  } }, event: { async *subscribe() {} }, session: { async hook() { return {async dispose() {}}; } } });
-  t.after(dispose);
+  }, (_, view) => pushes.push(view));
   await rpc.view(); await immediate();
   const start = pushes.length;
   t.mock.timers.tick(15000); await immediate();
@@ -143,20 +164,14 @@ for (const replace of [false, true]) test(`one fast poller survives a ${replace 
   const calls = [], pushes = [], old = Promise.withResolvers();
   const id = `test.reload.${replace}`;
   async function start(rev) {
-    let rpc;
-    const plugin = createQuotaPlugin({
+    const {rpc, stop:detach} = await mount({
       id, revision: () => rev, linger: 15000, pollMs: {cursor:2000},
-      makeAccounts: () => ({ dispose() {} }), logins: async () => ({}), display: r => r,
       readers: () => ({ async readActive(_, send, keys) {
         if (keys.includes("cursor")) calls.push(rev);
         if (replace && rev === 1 && calls.length === 1) await old.promise;
         for (const k of keys) send(k, {percent: 50, percentText: `${rev}0%`});
       } }),
-    });
-    const detach = await plugin.setup({rpc:{async register(_, handlers){
-      rpc = handlers;
-      return {events:{async emit(_, view){ pushes.push(view); }}, async dispose() {}};
-    }}, event:{async *subscribe(){}}, session:{async hook(){return {async dispose(){}};}}});
+    }, {emit: (_, view) => pushes.push(view)});
     const {boot} = await rpc.view(); await immediate();
     return {boot,detach};
   }
@@ -173,6 +188,25 @@ for (const replace of [false, true]) test(`one fast poller survives a ${replace 
   assert.ok(pushes.slice(before).every(v => v.boot === second.boot));
 });
 
+test("adding a read-only balance card cannot expose account actions", async t => {
+  const provider = "usage-only";
+  const calls = [];
+  const rpc = await fixture(t, {
+    id: "test.read.only",
+    makeAccounts: () => ({
+      dispose() {},
+      async select(key) { calls.push(key); return {ok:true}; },
+    }),
+  });
+  PROVIDERS.push(provider);
+  try {
+    assert.equal((await rpc.select({provider, id:"row"})).ok, false);
+    assert.deepEqual(calls, []);
+  } finally {
+    PROVIDERS.pop();
+  }
+});
+
 test("the public adapter exposes local sign-in and rejects unknown connections", async t => {
   const {rpc} = await host(t);
   assert.equal((await rpc.view()).accountSignIn, true);
@@ -181,12 +215,10 @@ test("the public adapter exposes local sign-in and rejects unknown connections",
 });
 
 test('removal requires the separate confirmation stage and never shares the normal selection path',async t=>{
-  let rpc;const received=[];
-  const plugin=createQuotaPlugin({id:'test.removal',logins:async()=>({}),display:v=>v,
+  const received=[];
+  const rpc = await fixture(t, {id:'test.removal',
     makeAccounts:()=>({dispose(){},select:assert.fail,snapshot:()=>({rows:[]}),
       async remove(provider,input){received.push([provider,input]);return {ok:true}}})});
-  t.after(await plugin.setup({rpc:{async register(_,methods){rpc=methods;return {events:{async emit(){}},async dispose(){}}}},
-    session:{async hook(){return {async dispose(){}}}},event:{async *subscribe(){}}}));
   for(const data of [{stage:'confirm',ticket:'draft'},{stage:'confirm',ticket:'draft',confirmed:'yes'},
     {stage:'confirm',ticket:'draft',confirmed:true,id:'x'},{stage:'prepare',id:'x',scope:'all'}]){
     assert.equal((await rpc.remove({provider:'cursor',...data})).ok,false);
@@ -198,17 +230,14 @@ test('removal requires the separate confirmation stage and never shares the norm
 });
 
 test("optional sign-in receives only the allowed fields, independent of account lists", async t => {
-  let rpc;
   const calls = [];
   let reads = 0;
-  const plugin = createQuotaPlugin({
-    id:"test.signIn", primary:"zh", logins:async()=>({}), display:r=>r,
+  const rpc = await fixture(t, {
+    id:"test.signIn", primary:"zh",
     runtime:()=>({build:"fixture"}),
     makeAccounts:()=>({dispose(){},async signIn(provider, request){calls.push([provider, request]); return {ok:true};}}),
     readers:()=>({async readActive(_, send, keys){reads++;for(const key of keys) send(key,{disconnected:true});}}),
   });
-  t.after(await plugin.setup({rpc:{async register(_,handlers){rpc=handlers;return {events:{async emit(){}},async dispose(){}};}},
-    session:{async hook(){return {async dispose(){}};}},event:{async *subscribe(){}}}));
   const inspection = await rpc.view({inspect:true}); await immediate();
   assert.deepEqual(inspection,{boot:inspection.boot,accountSignIn:true,build:"fixture"});
   assert.equal(reads,0);
@@ -233,26 +262,22 @@ test("optional sign-in receives only the allowed fields, independent of account 
 
 test('account change checks refresh open lists without forcing a quota poll',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout','setInterval'],now:1800000000000});
-  const pushed=[];let rpc,metadata=1,seen=1,checks=0,reads=0,opened=false;
-  const stub=createQuotaPlugin({id:'test.accountChanges',logins:async()=>({}),display:value=>value,
+  const pushed=[];let metadata=1,seen=1,checks=0,reads=0,opened=false;
+  const rpc = await fixture(t, {id:'test.accountChanges',
     readers:()=>({async readActive(_logins,send,keys){reads++;for(const key of keys)send(key,{disconnected:true});}}),
     makeAccounts:({emit})=>({dispose(){},open:async()=>{opened=true;return {boot:'synthetic',provider:'cursor',version:1,rows:[]}},
-      checkChanges(){checks++;if(opened&&seen!==metadata){seen=metadata;emit({provider:'cursor',version:metadata,rows:metadata===2?[{id:'row',available:false}]:metadata===3?[{id:'row',available:true}]:[]});}}})});
-  t.after(await stub.setup({rpc:{async register(_,handlers){rpc=handlers;return {events:{async emit(name,data){if(name==='accounts')pushed.push(data)}},async dispose(){}}}},
-    event:{async *subscribe(){}},session:{async hook(){return {async dispose(){}}}}}));
+      checkChanges(){checks++;if(opened&&seen!==metadata){seen=metadata;emit({provider:'cursor',version:metadata,rows:metadata===2?[{id:'row',available:false}]:metadata===3?[{id:'row',available:true}]:[]});}}})}, (event, data) => { if (event === "accounts") pushed.push(data); });
   await rpc.view();await immediate();await rpc.accounts({provider:'cursor'});assert.equal(reads,1);
   for(metadata=2;metadata<=4;metadata++){t.mock.timers.tick(15000);await immediate();}
   assert.equal(checks,3);assert.equal(reads,1);assert.deepEqual(pushed.map(p=>p.rows[0]?.available),[false,true,undefined]);
 });
 
 test('managed providers support optional display fields and default to shared removal',async t=>{
-  const edits=[],removals=[];let rpc;
-  const plugin=createQuotaPlugin({id:'test.accountDefaultScope',display:v=>v,logins:async()=>({}),
+  const edits=[],removals=[];
+  const rpc = await fixture(t, {id:'test.accountDefaultScope',
     makeAccounts:()=>({dispose(){},snapshot:()=>({rows:[]}),
       async edit(...input){edits.push(input);return {ok:true,shared:true}},
       async remove(...input){removals.push(input);return {ok:true,shared:true}}})});
-  t.after(await plugin.setup({rpc:{async register(_,handlers){rpc=handlers;return {events:{async emit(){}},async dispose(){}}}},
-    event:{async *subscribe(){}},session:{async hook(){return {async dispose(){}}}}}));
   for(const provider of ['copilot','cursor','openai']){
     assert.ok((await rpc.edit({provider,id:'row',action:'gmid',value:'bot-id'})).ok);
     assert.deepEqual(edits.at(-1),[provider,'row','gmid','bot-id']);
@@ -325,7 +350,7 @@ async function stamped(t) {
   const login = { id: "row", label: "Old", value: { access:access('issuer|user',1), metadata: { userID: "user", teamID: 1 } } };
   const state = { login, reads: [], updates: [] };
   let stamp = 1;
-  const stop = await createQuotaPlugin({
+  state.rpc = await fixture(t, {
     id: "stamp-fixture", stamp: () => stamp,
     logins: async () => ({ cursor: structuredClone(login) }),
     readers: () => ({ async readActive(_logins, onCard, keys) {
@@ -338,15 +363,7 @@ async function stamped(t) {
       snapshot: provider => ({ provider, rows: [{ id: "used", active: true }, { id: "spare", active: false }] }),
       dispose() {},
     }),
-  }).setup({
-    rpc: { async register(_, methods) {
-      state.rpc = methods;
-      return { events: { async emit(_name, value) { state.updates.push(value); } }, async dispose() {} };
-    } },
-    session: { async hook() { return { async dispose() {} }; } },
-    event: { async *subscribe() {} },
-  });
-  t.after(stop);
+  }, (_, view) => state.updates.push(view));
   await state.rpc.view();
   await settle();
   return Object.assign(state, { settle, access, async changed(edit) {
@@ -401,4 +418,118 @@ test("rotation retires live reply bindings without starting a refresh loop", asy
   reply(10);
   assert.equal(last().providers[0].meters[0].percent, 38);
   assert.equal(requests.length, 3);
+});
+
+test("an independent Copilot reader failure cannot cancel a delayed Grok Build or ChatGPT reading", async t => {
+  const slow = Promise.withResolvers(), updates = [];
+  const rpc = await fixture(t, {
+    id:"test.separate",independent:true,
+    logins: async (_, keys) => {
+      if (keys[0] === "copilot") throw Error("private backend detail");
+      return {};
+    },
+    readers: () => ({ async readActive(_,deliver,[key]){
+      await slow.promise;
+      deliver(key,{percent:73,percentText:"73%",tone:"normal"});
+    }}),
+  }, (_, view) => updates.push(view));
+  await rpc.view();
+  await immediate();
+  slow.resolve();
+  await immediate();
+  assert.deepEqual(updates.at(-1).providers.map(p=>p.status), ["error","ready","ready"]);
+  assert.doesNotMatch(JSON.stringify(updates), /private backend detail/);
+});
+
+test("a picker failure does not swallow this switch or any later provider changes", async t => {
+  t.mock.timers.enable({apis:["Date","setTimeout","setInterval"], now:1_800_000_000_000});
+  const events = new EventEmitter(), calls = [], updates = [];
+  let fail = true;
+  const rpc = await fixture(t, {
+    id: "test.switches", independent: true,
+    makeAccounts: () => ({dispose(){}, nativeEvent() {
+      if (fail) { fail = false; throw Error("picker closed"); }
+    }}),
+    readers: () => ({ async readActive(_,send,[key]) {
+      calls.push(key);
+      send(key, {percent:42,percentText:"42%",tone:"normal"});
+    }}),
+  }, (_,view) => updates.push(view), events);
+  await rpc.view();
+  await immediate();
+  for (const key of ["copilot", "cursor", "openai"]) {
+    calls.length = 0;
+    const peers = view => view.providers.filter(p => p.key !== key);
+    const before = peers(updates.at(-1));
+    const count = updates.length;
+    events.emit("update", { type:"credential.switched", data:{integrationID:key === "copilot" ? "github-copilot" : key} });
+    await immediate();
+    t.mock.timers.tick(400);
+    await immediate();
+    assert.deepEqual(calls, [key]);
+    for (const next of updates.slice(count)) assert.deepEqual(peers(next), before);
+  }
+});
+
+for (const linger of [0,15000]) test(`repeated detach cannot retire a replacement location with linger ${linger}`, async t => {
+  t.mock.timers.enable({apis:["Date","setTimeout","setInterval"], now:1_800_000_000_000});
+  const updates = [];
+  let registrationsClosed = 0, readersClosed = 0;
+  const profile = {
+    id:"test.detach."+linger, linger,
+    makeAccounts: () => ({dispose(){ readersClosed++; }}),
+  };
+  const first = await mount(profile, {register: async () => ({
+    events:{async emit(){}}, async dispose(){registrationsClosed++;}
+  })});
+  const second = await mount(profile, {emit: (_, view) => updates.push(view)});
+  t.after(() => {second.stop();t.mock.timers.tick(linger+1);});
+  first.stop();
+  first.stop();
+  t.mock.timers.tick(linger+1);
+  await second.rpc.refresh();
+  await immediate();
+  assert.ok(updates.length > 0, "replacement still publishes quota updates");
+  assert.equal(readersClosed,0);
+  assert.equal(registrationsClosed,1);
+  second.stop();
+  t.mock.timers.tick(linger+1);
+  assert.equal(readersClosed,1);
+});
+
+for (const stage of ["accounts","registration"]) test(`failed ${stage} setup releases the first listener and allows a clean retry`, async t => {
+  t.mock.timers.enable({apis:["Date","setTimeout","setInterval"],now:1_800_000_000_000});
+  let attempts = 0;
+  const updates = [];
+  const fail = () => { throw Error("setup failed"); };
+  const profile = {
+    id:"test.retry."+stage,
+    makeAccounts() {
+      if (++attempts === 1 && stage === "accounts") fail();
+      return {dispose(){}};
+    },
+  };
+  await assert.rejects(mount(profile, {register: fail}), /setup failed/);
+  const rpc = await fixture(t,profile,(_,view)=>updates.push(view));
+  await rpc.refresh();
+  await immediate();
+  assert.equal(attempts,2);
+  assert.ok(updates.length > 0, "only the successful location should receive events");
+});
+
+test("a pending registration cannot mask or stop an already connected location", async t => {
+  const pending = Promise.withResolvers(), updates = [];
+  const profile = {id:"test.overlap"};
+  const first = mount(profile, {register: () => pending.promise});
+  await immediate();
+  const rpc = await fixture(t, profile, (_,view) => updates.push(view));
+  await rpc.refresh();
+  await immediate();
+  const before = updates.length;
+  pending.reject(Error("registration failed"));
+  await assert.rejects(first, /registration failed/);
+  await rpc.refresh();
+  await immediate();
+  assert.ok(before > 0, "a ready location should publish while its peer is pending");
+  assert.ok(updates.length > before, "failure must not detach its peer");
 });

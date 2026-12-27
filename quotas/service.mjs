@@ -4,7 +4,7 @@
 // one reader, one cache and one switch path.
 import { createHash, randomUUID } from "node:crypto";
 import { MINUTE } from "./lib/time.mjs";
-import { mergeReadings } from "./readings.mjs";
+import { mergeReadings, PROVIDERS } from "./readings.mjs";
 import { watchQuota } from "./refresh.mjs";
 import { QUOTA_RPC } from "./rpc.js";
 import { cursorSubject, chatgptSubject } from "./lib/providers.mjs";
@@ -13,9 +13,10 @@ import { COPILOT_HEADER, copilotHeader, openaiFrame, nextReadAt, shown } from ".
 
 // Clients call `view` every two minutes; without one for this long nobody is watching.
 const WATCH_MS = 5 * MINUTE;
-const INTEGRATIONS = new Set(["github-copilot", "cursor", "openai"]);
-const PROVIDERS = new Set(["copilot", "cursor", "openai"]);
-const cardKey = id => id === "github-copilot" ? "copilot" : id;
+const integration = key => key === "copilot" ? "github-copilot" : key;
+// Profiles can add read-only cards. Only the built-in connections have account RPCs.
+const ACCOUNT_PROVIDERS = [...PROVIDERS];
+const INTEGRATIONS = new Map(ACCOUNT_PROVIDERS.map(key => [integration(key), key]));
 
 const digest = value => createHash("sha256").update(String(value)).digest("hex");
 
@@ -24,13 +25,14 @@ function createHub(profile, symbol) {
   const boot = randomUUID();
   const activeIds = new Map();
   const listeners = [];
-  const context = () => listeners[0]?.ctx;
+  // During overlapping setup, only an established RPC can carry updates.
+  const active = () => listeners.find(listener => listener.registration) ?? listeners[0];
+  const context = () => active()?.ctx;
   const localize = profile.localize ?? (value => value);
   let data = null;
   let seq = 0;
   let refreshing = false;
   let lastSeen = 0;
-  let users = 0;
   let stopped = false;
   // Hash of the active Copilot token at the last read: a reply header counts only
   // when its request used that token, so a reply from before a switch is ignored.
@@ -63,11 +65,9 @@ function createHub(profile, symbol) {
   }
 
   // Clients receive RPC events from every location, so one location emitting is enough.
-  // The oldest attached location sends; when it unloads, the next one takes over.
   const emit = (name, payload) => {
     if (stopped) return;
-    const [listener] = listeners;
-    try { listener?.emit(name, payload); } catch {}
+    try { void active()?.registration?.events.emit(name, payload).catch(() => {}); } catch {}
   };
   function view() {
     // One cached snapshot serves windows with different languages. Language
@@ -99,7 +99,7 @@ function createHub(profile, symbol) {
       [r?.validUntil, r?.stale ? null : r?.freshUntil]).filter(Number.isFinite));
     if (Number.isFinite(next)) expiryTimer = setTimeout(publish, Math.min(2147483647, Math.max(1, next - Date.now())));
   };
-  const wanted = () => !stopped && users > 0 && Date.now() - lastSeen < WATCH_MS;
+  const wanted = () => !stopped && listeners.length > 0 && Date.now() - lastSeen < WATCH_MS;
 
   // Some integrations share an external change signal. Compare only
   // in-memory identity digests before refreshing individual providers.
@@ -122,11 +122,10 @@ function createHub(profile, symbol) {
       if (!reader) return;
       const version = revision;
       try {
-        const logins = await profile.logins(context(), [...PROVIDERS], accounts);
+        const logins = await profile.logins(context(), [...ACCOUNT_PROVIDERS], accounts);
         if (!reader) return;
         if (revision !== version) { checkSelection(); return; }
-        for (const id of INTEGRATIONS) {
-          const key = cardKey(id);
+        for (const [id, key] of INTEGRATIONS) {
           const before = identities.get(key);
           if (!before) continue;
           const after = identity(logins[id],key);
@@ -151,14 +150,15 @@ function createHub(profile, symbol) {
       cursorFirst = 0;
     }
     if (profile.independent && keys.length > 1) {
-      await Promise.all(keys.map(key => read(onCard, [key], k => current(k ?? key) && (k == null || k === key))));
+      // Finish the pass only once every independent reader has settled.
+      // The watcher's normal failure path covers any missing cards.
+      await Promise.allSettled(keys.map(key => read(onCard, [key], k => current(k ?? key) && (k == null || k === key))));
       return;
     }
     const s = profile.readers();
     const logins = await profile.logins(context(), keys, accounts);
     if (!current()) return;
-    for (const id of INTEGRATIONS) {
-      const key = cardKey(id);
+    for (const [id, key] of INTEGRATIONS) {
       if (current(key)) activeIds.set(key, logins[id]?.id);
       if (current(key) && profile.stamp) identities.set(key, identity(logins[id],key));
     }
@@ -180,7 +180,7 @@ function createHub(profile, symbol) {
         else if (owner && token) openaiAuth ??= { token, owner };
         if (reading?.expired && profile.recover) reading = renewOpenai(reading);
       }
-      const login = logins[key === "copilot" ? "github-copilot" : key];
+      const login = logins[integration(key)];
       onCard(key, profile.display(reading, login));
     }, keys.filter(current));
   }
@@ -364,11 +364,15 @@ function createHub(profile, symbol) {
     attach(listener) {
       clearTimeout(linger);
       listeners.push(listener);
-      if (users++ === 0 && !reader) start();
+      if (!reader) {
+        // Startup can fail after the poller has already been allocated.
+        try { start(); } catch (error) { stop(); throw error; }
+      }
       return () => {
         const index = listeners.indexOf(listener);
-        if (index >= 0) listeners.splice(index, 1);
-        if (--users > 0 || stopped) return;
+        if (index < 0) return;
+        listeners.splice(index, 1);
+        if (listeners.length || stopped) return;
         if (profile.linger) linger = setTimeout(stop, profile.linger);
         else stop();
       };
@@ -377,7 +381,7 @@ function createHub(profile, symbol) {
   return hub;
 }
 
-const providerOf = input => PROVIDERS.has(input?.provider) ? input.provider : null;
+const providerOf = input => ACCOUNT_PROVIDERS.includes(input?.provider) ? input.provider : null;
 
 // Adapters are supplied by the module entry point. No RPC input, environment
 // variable or plugin option can choose a module to load.
@@ -395,18 +399,20 @@ export function createQuotaPlugin(profile) {
       if (previous?.revision !== revision) previous?.stop?.();
       const hub = previous?.revision === revision ? previous : (globalThis[symbol] = createHub(profile, symbol));
       hub.revision = revision;
-      let registration;
-      const detach = hub.attach({ctx, emit(name, payload) {
-        void registration?.events.emit(name, payload).catch(() => {});
-      }});
+      const listener = {ctx};
+      const detach = hub.attach(listener);
       const controller = new AbortController();
       void (async () => {
         try {
           for await (const event of ctx.event.subscribe({ types: ["credential.switched", "credential.updated"], signal: controller.signal })) {
             if (controller.signal.aborted) break;
-            if (!INTEGRATIONS.has(event.data?.integrationID)) continue;
-            const key = cardKey(event.data.integrationID);
-            if (PROVIDERS.has(key) && await hub.accountChanged(key,event.data.credentialID,event.type === 'credential.switched')) continue;
+            const key = INTEGRATIONS.get(event.data?.integrationID);
+            if (!key) continue;
+            try {
+              if (await hub.accountChanged(key, event.data.credentialID, event.type === "credential.switched")) continue;
+            } catch {
+              // A failed picker update must not terminate the sidebar's event subscription.
+            }
             if (controller.signal.aborted) break;
             if (event.type === "credential.updated") hub.credentialUpdated(key, event.data.credentialID);
             else hub.credentialSwitched(key);
@@ -438,9 +444,16 @@ export function createQuotaPlugin(profile) {
       }, "openai");
       await hook("experimental.ws.receive", input => hub.onOpenaiFrame(input.frame, bindings.get(socketKey(input))), "openai");
       await hook("model.request", () => hub.onCursorTurn(), "cursor");
-      const unhook = () => { bindings.clear(); for (const h of hooks.splice(0)) void h.dispose().catch(() => {}); };
+      const release = () => {
+        if (controller.signal.aborted) return;
+        controller.abort();
+        detach();
+        bindings.clear();
+        for (const h of hooks.splice(0)) void h.dispose().catch(() => {});
+        void listener.registration?.dispose().catch(() => {});
+      };
       try {
-        registration = await ctx.rpc.register(QUOTA_RPC, {
+        listener.registration = await ctx.rpc.register(QUOTA_RPC, {
           view: async input => {
             if (input?.inspect === true) return hub.inspect();
             hub.touch();
@@ -497,17 +510,10 @@ export function createQuotaPlugin(profile) {
           },
         });
       } catch (error) {
-        controller.abort();
-        unhook();
-        detach();
+        release();
         throw error;
       }
-      return () => {
-        controller.abort();
-        unhook();
-        detach();
-        void registration.dispose().catch(() => {});
-      };
+      return release;
     },
   };
 }

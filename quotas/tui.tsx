@@ -44,9 +44,11 @@ export default Plugin.define({
     }, () => advance(n => n + 1))
     const view = createMemo(() => { elapsed(); return local.localized(snapshot(), locale()) })
     const [failed, setFailed] = createSignal(false)
-    const [rawLists, setLists] = createSignal<Record<string, any>>({})
+    const [listVersion, setListVersion] = createSignal(0)
+    const invalidate = () => setListVersion(n => n + 1)
     const listOf = (provider: string) => {
-      const raw = rawLists()[provider]
+      listVersion()
+      const raw = stream.getList(provider)
       return raw?.[locale()] || raw
     }
     const quota = ctx.client.rpc(QUOTA_RPC)
@@ -66,34 +68,18 @@ export default Plugin.define({
     const toast = (message: string, variant: "info" | "success" | "warning" | "error" = "info", title?: string) =>
       ctx.ui.toast.show({ title, message, variant })
 
-    // A restarted service starts its sequence again; a late answer must not undo a newer push.
-    const acceptView = (next: any) => {
-      if (!next?.boot) return
-      if (snapshot()?.boot === next.boot && snapshot().seq > next.seq) return
-      if (snapshot() && snapshot().boot !== next.boot) setLists({})
-      setFailed(false)
-      setView(next)
-      local.watch(next)
-    }
-    const acceptList = (next: any) => {
-      if (!next?.provider || !next.boot || (snapshot()?.boot && snapshot().boot !== next.boot)) return
-      setLists((all) => {
-        const old = all[next.provider]
-        if (old && old.boot === next.boot && next.version < old.version) return all
-        return { ...all, [next.provider]: next }
-      })
-    }
-    const loadView = async (method: "view" | "refresh") => {
-      const before = snapshot()
-      try {
-        const next: any = await quota[method]({})
-        if (before !== snapshot() && snapshot()?.boot !== next.boot) return
-        acceptView(next)
-      } catch {
-        if (before === snapshot()) setFailed(true)
-      }
-    }
-
+    const stream = clock.channel({
+      read: (method: "view" | "refresh") => quota[method]({}),
+      view(next: any, restart: boolean) {
+        if (restart) { picker++; invalidate() }
+        setFailed(false)
+        setView(next)
+        local.watch(next)
+      },
+      list: invalidate,
+      offline: () => setFailed(true),
+    })
+    const { acceptView, acceptList, loadView } = stream
     const stopView = quota.events.on("updated", (event: any) => acceptView(event.data))
     const stopLists = quota.events.on("accounts", (event: any) => acceptList(event.data))
     void loadView("view")
@@ -123,9 +109,10 @@ export default Plugin.define({
     async function remove(provider:string,id:string) {
       const row=rowOf(provider,id)
       if (!row?.canRemove || signingIn) return
-      const boot=snapshot()?.boot, server=ctx.client
+      const server=ctx.client
       const location = ctx.location ? {directory: ctx.location.directory} : undefined
-      const current=()=>!disposed && boot===snapshot()?.boot && ctx.client===server
+      const shown = picker
+      const current=()=>!disposed && shown===picker && ctx.client===server
       try {
         const result=await operations.remove({provider,row,tr,current,update:acceptList,
           confirm:(title:string,message:string,confirm:string)=>ctx.ui.dialog.confirm({title,message,label:{confirm,cancel:tr("取消","Cancel")}}),
@@ -220,7 +207,7 @@ export default Plugin.define({
     function accountActions(provider:string) {
       const rows: any[] = listOf(provider)?.rows || []
       const actions: any[] = [
-        { bind: "ctrl+r", title: tr("重新查询", "Refresh"), selection: "none", onTrigger: () => void reload(provider) },
+        { bind: "ctrl+r", title: tr("重新查询", "Refresh"), selection: "none", onTrigger: () => void loadList(provider, true) },
       ]
       if (supportsSignIn()) {
         actions.push({bind:"ctrl+a", title:tr("添加账号", "Add account"), selection:"none", onTrigger:()=>void signIn(provider)})
@@ -261,29 +248,19 @@ export default Plugin.define({
       ctx.ui.dialog.set({ size: "large" })
       void picked.then((id) => {
         if (picker !== shown || disposed) return
-        picker++
         if (id !== undefined) void select(provider, id)
       })
     }
 
-    async function showAccounts(provider: string) {
-      try {
-        const list: any = await quota.accounts({ provider })
-        if (snapshot()?.boot && list.boot && list.boot !== snapshot().boot) return
-        if (list.ok === false) { toast(translated(list, "error") || tr("无法查询", "Could not load accounts"), "error"); return }
-        acceptList(list)
-        present(provider)
-      } catch {
-        toast(tr("读不了账号列表", "Could not load accounts"), "error")
-      }
-    }
+    const loadList = (provider: string, force = false) => stream.loadList(provider, async () => {
+      const next = await quota.accounts({ provider, ...(force ? { force } : {}) })
+      if (force && next.ok !== false && next.error) toast(translated(next, "error"), "error")
+      return next
+    }, (error: any) => toast(translated(error, "error") || tr("读不了账号列表", "Could not load accounts"), "error"))
 
-    async function reload(provider: string) {
-      try {
-        const list: any = await quota.accounts({ provider, force: true })
-        if (list.ok === false || list.error) toast(translated(list, "error") || tr("无法查询", "Could not load accounts"), "error")
-        if (list.ok !== false) acceptList(list)
-      } catch { toast(tr("额度服务未就绪", "Quota service unavailable"), "error") }
+    async function showAccounts(provider: string) {
+      const requested = ++picker
+      if (await loadList(provider) && requested === picker && !disposed) present(provider)
     }
 
     async function select(provider: string, id: string) {
@@ -295,17 +272,14 @@ export default Plugin.define({
       if (row?.canRelogin && row.needsSignIn) return signIn(provider, row)
       if (!row || row.active) return
       if (row.state === "paused") { toast(tr(`${row.name} 已暂停查询，先在列表里按 ctrl+t 恢复`, `Checks paused for ${row.name}. Press Ctrl+T to resume.`), "warning"); return }
+      const shown = picker
       toast(tr(`正在切换到 ${row.name}`, `Switching to ${row.name}`))
       let result: any
       try { result = await quota.select({ provider, id }) } catch { result = { ok: false } }
+      if (disposed || shown !== picker) return
       if (!result.ok) { toast(translated(result, "error") || tr("切换失败", "Could not switch accounts"), "error", tr("没有切换", "Account unchanged")); return }
-      const notes: string[] = []
-      if (result.unread) notes.push(tr("它的额度还没读到", "Quota is still loading."))
-      const note=login.scopeNote(provider, result.shared === false ? {scope:'local'} : result, tr)
-      if(note)notes.push(note)
-      toast(notes.join(tr("，", " ")), "success", result.changed
-        ? tr(`已切换到 ${result.name}`, `Switched to ${result.name}`)
-        : tr(`已经在用 ${result.name}`, `Already using ${result.name}`))
+      const [title, message] = login.selectionNotice(provider, result, tr)
+      toast(message, "success", title)
     }
 
     async function editRow(provider: string, id: string, action?: "rename" | 'gmid') {
@@ -315,28 +289,22 @@ export default Plugin.define({
         toast(tr('这项账号操作暂不可用。','This account action is unavailable.'), "warning")
         return
       }
+      const shown = picker, server = ctx.client
       const kind = action ?? (row.paused ? "resume" : "pause")
       let name: string | undefined
       if (kind === "rename" || kind==='gmid') {
-        const current=kind==='gmid'?row.secondaryLabel||'':row.name
-        const entered = await ctx.ui.dialog.prompt({ title: kind==='gmid'?tr('修改 GMID','Edit GMID'):tr("改名", "Rename"),
-          description: [row.name, row.secondaryLabel].filter(Boolean).join(" · "), value:current })
-        if(entered==null){void showAccounts(provider);return}
-        name=entered.trim()
-        if ((!name && kind==='rename') || name === current) { void showAccounts(provider); return }
-        // Saving can wait for a configuration sync before the list comes back.
+        name = await operations.editName(row, kind, tr, (spec: any) => ctx.ui.dialog.prompt(spec))
+        if (disposed || shown !== picker || server !== ctx.client) return
+        if (name == null) return showAccounts(provider)
         toast(tr("正在保存……", "Saving…"))
       }
       let result: any
       try { result = await quota.edit({ provider, id, action: kind, name }) } catch { result = { ok: false } }
-      if (result.ok) toast([kind==='gmid' ? tr(`已更新 ${row.name} 的 GMID`, `GMID updated for ${row.name}`) : kind === "rename"
-        ? tr(`已改名为 ${result.name}`, `Renamed to ${result.name}`)
-        : result.paused
-          ? tr(`${result.name} 已暂停查询`, `Checks paused for ${result.name}`)
-          : tr(`${result.name} 已恢复查询`, `Checks resumed for ${result.name}`),login.scopeNote(provider,result,tr)].filter(Boolean).join('\n'), "success")
+      if (disposed || shown !== picker || server !== ctx.client) return
+      if (result.ok) toast(login.editNotice(provider, kind, row, result, tr).filter(Boolean).join("\n"), "success")
       else toast(translated(result, "error") || tr("修改失败", "Could not update account"), "error", tr("没有修改", "No changes made"))
-      if (result.ok && result.list)acceptList(result.list)
-      if (kind === "rename" || kind==='gmid') void showAccounts(provider)
+      const updated = result.ok && result.list?.provider === provider && acceptList(result.list)
+      if (kind === "rename" || kind === "gmid") updated ? present(provider) : void showAccounts(provider)
     }
 
     // ── Sidebar section ─────────────────────────────────────────────
@@ -442,70 +410,31 @@ export default Plugin.define({
 
     // Match the built-in Plugins command. The base keymap is unreachable
     // while the prompt's slash completion or command palette owns input.
-    ctx.keymap.layer(() => ({
-      mode: "global",
-      commands: [{
-        id: "quota-sidebar.language",
-        title: tr("切换额度面板语言", "Change quota language"),
-        group: tr("额度", "Quota"),
-        palette: true,
-        slash: { name: "quota-language", arguments: true },
-        run: (input?: string) => {
-          const requested = typeof input === "string" ? input.trim().toLowerCase() : ""
-          const next = requested || (settings.language === "en" ? "zh" : settings.language === "zh" ? "auto" : "en")
-          if (!["en", "zh", "auto"].includes(next)) {
-            toast("/quota-language en | zh | auto", "warning")
-            return
-          }
+    ctx.keymap.layer(() => {
+      const spec = operations.commands(tr, {
+        show: (provider: string) => { void showAccounts(provider) },
+        refresh: () => { void loadView("refresh") },
+        namesTitle: showNames() ? tr("隐藏额度账号名", "Hide account names") : tr("显示额度账号名", "Show account names"),
+        names() {
+          void updateSettings((draft: any) => { draft.showNames = draft.showNames !== true })
+            .catch((error: unknown) => console.error("quota-sidebar: could not save name setting", error))
+        },
+        language(input?: string) {
+          const next = operations.nextLanguage(input, settings.language)
+          if (!next) return toast("/quota-language en | zh | auto", "warning")
           void updateSettings((draft: any) => { draft.language = next })
             .then(() => toast(next === "auto" ? tr("额度面板跟随系统语言", "Quota language set to automatic")
               : tr("额度面板语言已切换为中文", "Quota language set to English"), "success"))
             .catch(() => toast(tr("无法保存语言设置", "Could not save language"), "error"))
         },
-      }, {
-        id: "quota-sidebar.refresh",
-        title: tr("刷新额度", "Refresh quota"),
-        group: tr("额度", "Quota"),
-        palette: true,
-        slash: { name: "quota" },
-        run: () => { void loadView("refresh") },
-      }, {
-        id: "quota-sidebar.copilot",
-        title: tr("Copilot 账号与额度", "Copilot accounts and quota"),
-        group: tr("额度", "Quota"),
-        palette: true,
-        slash: { name: "quota-copilot" },
-        run: () => { void showAccounts("copilot") },
-      }, {
-        id: "quota-sidebar.cursor",
-        title: tr("Grok Build 账号与额度", "Grok Build accounts and quota"),
-        group: tr("额度", "Quota"),
-        palette: true,
-        slash: { name: "quota-cursor" },
-        run: () => { void showAccounts("cursor") },
-      }, {
-        id: "quota-sidebar.openai",
-        title: tr("ChatGPT 账号与额度", "ChatGPT accounts and quota"),
-        group: tr("额度", "Quota"),
-        palette: true,
-        slash: { name: "quota-openai" },
-        run: () => { void showAccounts("openai") },
-      }, {
-        id: "quota-sidebar.names",
-        title: showNames() ? tr("隐藏额度账号名", "Hide account names") : tr("显示额度账号名", "Show account names"),
-        group: tr("额度", "Quota"),
-        palette: true,
-        slash: { name: "quota-names" },
-        run: () => {
-          void updateSettings((draft: any) => { draft.showNames = draft.showNames !== true })
-            .catch((error: unknown) => console.error("quota-sidebar: could not save name setting", error))
-        },
-      }],
-    }))
+      })
+      return { mode: "global", commands: [spec.language, ...spec.primary].map(cmd =>
+        ({ ...cmd, id: "quota-sidebar." + cmd.id, palette: true })) }
+    })
 
     return () => {
       disposed = true
-      picker++
+      stream.dispose()
       stopSignIn()
       local.dispose()
       clearTimeout(deadline)

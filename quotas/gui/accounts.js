@@ -74,7 +74,7 @@ function row(r, env, key) {
       : { id: "pause", title: tr("暂停查询", "Pause checks") })
     if (r.canRemove) items.push({ id: "remove", title: tr("删除", "Remove"), danger: true })
     const picked = await env.Menu.OpenAsync({ ...position, label: r.name, items })
-    if (!picked || !items.some(item => item.id === picked && item.enabled !== false)) return
+    if (!picked || !env.current() || !items.some(item => item.id === picked && item.enabled !== false)) return
     if (picked === "relogin") return env.relogin(r)
     if (picked === "remove") return env.remove(r, position)
     return env.edit(r, picked)
