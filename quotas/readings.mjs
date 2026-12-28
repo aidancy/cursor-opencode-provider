@@ -3,6 +3,20 @@ import { resetCountdown } from "./lib/time.mjs";
 export const TITLES = { copilot: "Copilot", cursor: "Grok Build", openai: "ChatGPT" };
 export const PROVIDERS = Object.keys(TITLES);
 
+// Account rows have a zero-width placeholder even when no quota was read.
+// Rank the displayed percentage, never credits, dollars or the active flag.
+function rank(row) {
+  if (row.percentText === "∞") return Infinity;
+  if (row.percentText === "-" || !Number.isFinite(row.percent) ||
+      (row.state && row.state !== "ready" && !row.cached)) return -1;
+  return row.percent;
+}
+
+export function orderAccounts(rows) {
+  return [...rows].sort((a, b) => rank(b) - rank(a) ||
+    String(a.name).localeCompare(String(b.name), "zh-CN") || String(a.id).localeCompare(String(b.id)));
+}
+
 const credits = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 

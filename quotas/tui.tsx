@@ -200,7 +200,7 @@ export default Plugin.define({
       if (r.state === "error") return <span style={{ fg: ink("danger") }}>{r.detail || tr("读取失败", "Unavailable")}</span>
       return [
         r.amount ? <span style={{ fg: muted() }}>{`${r.amount}  `}</span> : null,
-        <span style={{ fg: r.cached ? muted() : ink(r.tone) }}>{r.percentText}</span>,
+        <span style={{ fg: ink(r.tone) }}>{r.percentText}</span>,
       ]
     }
 
@@ -230,7 +230,7 @@ export default Plugin.define({
       const shown = ++picker
       const picked = ctx.ui.dialog.select<string>({
         title: tr(`${providerTitle(provider)} 账号`, `${providerTitle(provider)} accounts`),
-        placeholder: tr("剩余额度从多到少 · 搜索账号 · 回车或点击切换", "Highest remaining quota first · Search · Enter or click to switch"),
+        placeholder: tr("按剩余百分比降序 · 搜索账号 · 回车或点击切换", "Highest remaining percentage first · Search · Enter or click to switch"),
         current: focus || list.rows.find((r:any) => r.active)?.id,
         get options() {
           const rows: any[] = listOf(provider)?.rows || []

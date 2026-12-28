@@ -103,13 +103,13 @@ test("the picker lists only native OAuth accounts and sends display fields in bo
   assert.doesNotMatch(JSON.stringify(events), /native-|fixture-|accountKey|access|api-key|identity/);
 });
 
-test('a larger credit balance beats a higher percentage in both languages',async t=>{
+test('remaining percentage beats a larger credit balance in both languages',async t=>{
   const {api,replies}=fixture(t);
   replies['api.github.com']=init=>init.headers.Authorization.endsWith('first')
     ? Response.json({quota_snapshots:{premium_interactions:{entitlement:1000,remaining:200,percent_remaining:20}}}) : premium(80);
   await api.open('copilot');await tick();
   const list=api.snapshot('copilot');
-  for(const view of [list,list.zh])assert.deepEqual(view.rows.map(r=>r.percent),[20,80]);
+  for(const view of [list,list.zh])assert.deepEqual(view.rows.map(r=>r.percent),[80,20]);
 });
 
 test("activation requires a current opaque handle in the selected integration", async t => {

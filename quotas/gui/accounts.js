@@ -42,21 +42,21 @@ const canRename = r => r.canRename ?? r.editable
 function row(r, env, key) {
   const tr = env.tr
   const loading = r.state === "loading"
-  const dim = r.state === "paused" || (loading && !r.cached)
+  const dim = r.state === "paused"
   const name = [ui.text(r.name, style.TITLE, { shrink: true, minW: 0 })]
   if (r.secondaryLabel) name.push(ui.text(r.secondaryLabel, style.FAINT, { mono: true }))
   if (r.active) name.push(style.badge(tr("使用中", "Active"), "accent"))
   if(typeof r.available==='boolean')name.push(style.badge(r.available?tr('已收录','Available'):tr('接收登录中','Receiving sign-in'),'subtle'))
   const meta = [r.amount, r.reset].filter(Boolean).join(" · ")
   const sub = r.detail ? ui.text(r.detail, style.LINE, { color: r.state === "paused" || r.state==='receiving' ? "text-muted" : "status-danger" })
-    : ui.text(meta || (loading ? tr("查询中", "Checking…") : ""), style.LINE)
+    : ui.text(meta || (loading && !r.cached ? tr("查询中", "Checking…") : ""), style.LINE)
 
   const figure = loading && !r.cached
     ? ui.loader({ size: 14 })
-    : ui.text(r.percentText, style.BIG, { color: r.cached ? "text-weak" : style.ink(r.tone) })
+    : ui.text(r.percentText, style.BIG, { color: style.ink(r.tone) })
   const right = [ui.col({ w: 96, gap: 6, align: "end" }, [
     figure,
-    r.state === "ready" || r.cached ? style.track(r.percent, r.cached ? "muted" : r.tone, 3) : ui.box({ h: 3 }),
+    r.state === "ready" || r.cached ? style.track(r.percent, r.tone, 3) : ui.box({ h: 3 }),
   ])]
 
   const anchor = `quota-row-menu-${r.id}`
@@ -99,7 +99,9 @@ function row(r, env, key) {
     ...right,
   ])
   // The row owns normal clicks. Only a frame can receive a context menu.
-  return ui.frame({ key, w: "full", radius:ROW.radius, onContextMenu: ({x,y}) => openMenu({x,y}) }, [body])
+  // Rune tracks bounds by key and owns the exit lifetime and layout spring.
+  return ui.frame({ key, w: "full", radius:ROW.radius, ...env.motion,
+    onContextMenu: ({x,y}) => openMenu({x,y}) }, [body])
 }
 
 // What differs between a device code and a browser link, as [zh, en].
@@ -194,10 +196,11 @@ function render(list, env) {
   const tr = env.tr
   const line = status(list, now, tr)
   const rows = (list.rows || []).map(r => row(r, env, `quota-account-${r.id}`))
-  const body = rows.length
-    ? ui.col({ w: "full", gap: 2, px: 8, maxH: 460, scrollY: true }, rows)
-    : ui.col({ w: "full", px: 16, py: 24, align: "center" }, [
-      list.loading || (!list.version && !list.error) ? ui.loader({ size: 16 }) : ui.text(list.error || tr("没有可显示的账号", "No accounts to show"), style.LINE),
+  const body = ui.col({ key: `quota-rows-${list.provider}`, w: "full", gap: 2, px: 8, maxH: 460,
+    scrollY: true, layout: Boolean(env.motion) }, rows.length ? rows : [
+      ui.col({ w: "full", px: 8, py: 24, align: "center" }, [
+        list.loading || (!list.version && !list.error) ? ui.loader({ size: 16 }) : ui.text(list.error || tr("没有可显示的账号", "No accounts to show"), style.LINE),
+      ]),
     ])
   const footer = [
     ui.text(line.text, style.LINE, { color: line.tone === "danger" ? "status-danger" : "text-muted", grow: 1, shrink: true, minW: 0 }),
@@ -212,7 +215,7 @@ function render(list, env) {
   }))
   const children = [
     ui.dialogHeader({ title: list.provider === "copilot" ? tr("Copilot 账号", "Copilot accounts") : tr(`${env.nameOf(list.provider)} 账号`, `${env.nameOf(list.provider)} accounts`),
-      description: tr("按剩余额度从多到少排列，灰色数字是上次的缓存", "Highest remaining quota first. Gray figures show the last cached reading."),
+      description: tr("按剩余额度百分比从高到低排列", "Highest remaining percentage first"),
       wrapTitle: false }),
   ]
   if (list.notice) children.push(ui.text(list.notice, style.LINE, { px: 16, wrap: true, noWrap: false }))

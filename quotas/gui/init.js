@@ -308,12 +308,15 @@ module.exports = plugin.defineWindow((ctx) => {
     layer: "standard",
     radius: 12,
     hideScrollbar: true,
-    render: (_, props) => {
+    render: (frame, props) => {
       const provider = (props.data && props.data.provider) || dialogProvider
       changed.Version()
       const list = localizedList(provider), shown = picker
       const current = () => !disposed && picker === shown && provider === dialogProvider
       return accounts.render(list, {
+        motion: frame.reducedMotion ? null : {
+          layout: true, enter: "fade slide-up spring:0.24:0.12", exit: "fade scale spring:0.18:0",
+        },
         tr,
         signIn,
         nameOf,

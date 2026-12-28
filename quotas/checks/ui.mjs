@@ -160,7 +160,7 @@ async function desktop(snapshot = view(readings), fixture = {}) {
   await tick();
   assert.equal(slot.at, "sidebar.section");
   assert.ok(commands.has("quota"));
-  const frame = { Memo: (_key, _version, render) => render() };
+  const frame = { reducedMotion: fixture.reducedMotion, Memo: (_key, _version, render) => render() };
   const render = () => {
     drawing = true;
     try { return slot.render(frame); } finally { drawing = false; }
@@ -477,12 +477,12 @@ for (const provider of ['copilot','cursor','openai'])test(`${provider}: the dots
   byKey(host.render(),`quota-${provider}-list`).props.onPress();await tick();
   const dialog=host.dialog();
   const dots=byKey(dialog,'quota-row-menu-sample'), body=byKey(dialog,'quota-account-sample');
-  assert.match(nodes(dialog).find(n=>n.kind==='dialogHeader').props.description,/Highest remaining quota first/);
+  assert.match(nodes(dialog).find(n=>n.kind==='dialogHeader').props.description,/Highest remaining percentage first/);
   const ids=()=>nodes(host.dialog()).filter(n=>n.props.key?.endsWith('-pick')).map(n=>n.props.key);
   assert.deepEqual(ids(),['quota-account-sample-pick','quota-account-active-pick']);
   host.sendAccounts({...list,version:2,rows:list.rows.toReversed()});
   assert.deepEqual(ids(),['quota-account-active-pick','quota-account-sample-pick']);
-  host.language('zh');assert.match(JSON.stringify(host.dialog()),/按剩余额度从多到少排列/);host.language('en');
+  host.language('zh');assert.match(JSON.stringify(host.dialog()),/按剩余额度百分比从高到低排列/);host.language('en');
   assert.equal(nodes(dialog).filter(n=>n.props.icon==='outline-dots').length,2);
   assert.equal(dots.props.label,'More actions');assert.equal(dots.props.size,'small');
   await dots.props.onPress();await body.props.onContextMenu({x:275,y:90});await tick();
@@ -491,6 +491,38 @@ for (const provider of ['copilot','cursor','openai'])test(`${provider}: the dots
   const actions=Array.from(menus[0].items,x=>x.id).filter(Boolean);
   assert.deepEqual(actions,provider==='copilot'?['relogin','rename','pause','remove']:['relogin','rename','remove']);
   assert.deepEqual(host.calls.map(([,method])=>method),['view','accounts']);assert.ok(host.dialog());
+});
+
+for (const reducedMotion of [false, true]) test(`native account layout, color and identity across refresh (reduced=${reducedMotion})`, async () => {
+  const host = await desktop(view(readings), {reducedMotion});
+  const a = {id:"a", name:"Alpha", state:"ready", percent:81, percentText:"81%", tone:"normal"};
+  const b = {id:"b", name:"Beta", state:"ready", percent:15, percentText:"15%", tone:"danger"};
+  const list = {boot:"a", provider:"copilot", version:1, rows:[a,b]};
+  host.respond(() => ({ok:true,json:{output:list}}));
+  byKey(host.render(),"quota-copilot-list").props.onPress(); await tick();
+  const updates = host.panelUpdates();
+  const keys = () => Array.from(byKey(host.dialog(),"quota-rows-copilot").children, r => r.props.key);
+  const before = byKey(host.dialog(),"quota-account-a");
+  host.sendAccounts({...list,version:2,loading:true,cachedSince:now-60000,total:2,
+    rows:list.rows.map(r=>({...r,state:"loading",cached:true}))});
+  const during = byKey(host.dialog(),"quota-account-a");
+  assert.equal(JSON.stringify(during),JSON.stringify(before));
+  assert.equal(nodes(during).find(n=>n.text==="81%").props.color,"status-success");
+  assert.ok(nodes(during).some(n=>n.props.fill==="status-success"));
+  assert.match(JSON.stringify(host.dialog()),/Checking 0\/2.*cached/);
+  assert.equal(!!during.props.layout,!reducedMotion);
+  if (!reducedMotion) {
+    assert.match(during.props.enter,/fade slide-up spring:/);
+    assert.match(during.props.exit,/fade scale spring:/);
+  } else assert.equal(during.props.enter ?? during.props.exit, undefined);
+  host.sendAccounts({...list,version:3,rows:[b,{...a,percent:4,percentText:"4%",tone:"danger"}]});
+  assert.deepEqual(keys(),["quota-account-b","quota-account-a"]);
+  host.sendAccounts({...list,version:4,rows:[b]});
+  assert.deepEqual(keys(),["quota-account-b"]);
+  host.sendAccounts({...list,version:5,rows:[a,b]});
+  assert.deepEqual(keys(),["quota-account-a","quota-account-b"]);
+  assert.equal(host.panelUpdates(),updates);
+  host.dispose();
 });
 
 test("right-click renames the selected row, including a fresh local login, without triggering selection", async () => {

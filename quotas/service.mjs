@@ -4,7 +4,7 @@
 // one reader, one cache and one switch path.
 import { createHash, randomUUID } from "node:crypto";
 import { MINUTE } from "./lib/time.mjs";
-import { mergeReadings, PROVIDERS } from "./readings.mjs";
+import { mergeReadings, orderAccounts, PROVIDERS } from "./readings.mjs";
 import { watchQuota } from "./refresh.mjs";
 import { QUOTA_RPC } from "./rpc.js";
 import { cursorSubject, chatgptSubject } from "./lib/providers.mjs";
@@ -20,7 +20,7 @@ const INTEGRATIONS = new Map(ACCOUNT_PROVIDERS.map(key => [integration(key), key
 
 const digest = value => createHash("sha256").update(String(value)).digest("hex");
 
-function createHub(profile, symbol) {
+function createHub(profile, symbol, localize) {
   profile.begin?.();
   const boot = randomUUID();
   const activeIds = new Map();
@@ -28,7 +28,6 @@ function createHub(profile, symbol) {
   // During overlapping setup, only an established RPC can carry updates.
   const active = () => listeners.find(listener => listener.registration) ?? listeners[0];
   const context = () => active()?.ctx;
-  const localize = profile.localize ?? (value => value);
   let data = null;
   let seq = 0;
   let refreshing = false;
@@ -387,7 +386,13 @@ const providerOf = input => ACCOUNT_PROVIDERS.includes(input?.provider) ? input.
 // variable or plugin option can choose a module to load.
 export function createQuotaPlugin(profile) {
   const symbol = Symbol.for(profile.id);
-  const localize = profile.localize ?? (value => value);
+  // Custom adapters may return rows in billing order. Apply the same display
+  // policy to their RPC responses and progress events without touching inventory.
+  const localize = value => {
+    if (!profile.localize) return value;
+    const out = profile.localize(value);
+    return Array.isArray(out?.rows) ? { ...out, rows: orderAccounts(out.rows) } : out;
+  };
   return {
     id: "quota-sidebar",
     async setup(ctx) {
@@ -397,7 +402,7 @@ export function createQuotaPlugin(profile) {
       // Linger only helps a matching reload. Retire a superseded reader,
       // including any request that has not returned yet, before the new one runs.
       if (previous?.revision !== revision) previous?.stop?.();
-      const hub = previous?.revision === revision ? previous : (globalThis[symbol] = createHub(profile, symbol));
+      const hub = previous?.revision === revision ? previous : (globalThis[symbol] = createHub(profile, symbol, localize));
       hub.revision = revision;
       const listener = {ctx};
       const detach = hub.attach(listener);
