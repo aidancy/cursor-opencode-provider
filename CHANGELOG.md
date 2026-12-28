@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.16.3] - 2026-12-28
+
+### Changed
+
+- Account lists now show the highest remaining percentage first. Cached readings keep their colors during refresh. Desktop uses native transitions when accounts appear, disappear or change position.
+
 ## [0.16.2] - 2026-12-27
 
 ### Fixed

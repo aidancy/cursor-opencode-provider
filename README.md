@@ -34,7 +34,7 @@ This project is an enhanced and fixed version of [oakimov/cursor-opencode-provid
 - Switching models keeps completed tool results, errors and interruptions in history.
 - Each request uses the current tool list and permissions; withdrawn tools stay withdrawn.
 - Edits keep CRLF files intact; on Windows, no console window flashes at the start of a turn.
-- **One quota panel.** See Grok Build, GitHub Copilot and ChatGPT usage. Select a card to sign in or change the active account.
+- **One quota panel.** See Grok Build, GitHub Copilot and ChatGPT usage. Select a card to sign in or switch accounts. Each account list shows the highest remaining percentage first.
 
 Full history: [CHANGELOG.md](CHANGELOG.md).
 

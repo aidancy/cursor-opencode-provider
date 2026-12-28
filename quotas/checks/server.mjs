@@ -188,6 +188,34 @@ for (const replace of [false, true]) test(`one fast poller survives a ${replace 
   assert.ok(pushes.slice(before).every(v => v.boot === second.boot));
 });
 
+test("custom account lists sort RPCs and progress by percentage without changing the inventory", async t => {
+  const provider = "cursor", updates = [];
+  const rows = [
+    { id:"unknown", percent:0, percentText:"-", state:"loading" },
+    { id:"active", active:true, percent:20, amount:"$200", state:"ready" },
+    { id:"cached", percent:80, amount:"$80", cached:true, state:"loading" },
+    { id:"empty", percent:0, percentText:"0%", state:"ready" },
+    { id:"free", percent:100, percentText:"∞" },
+    { id:"full", percent:100, percentText:"100%" },
+  ];
+  const ids = list => list.rows.map(r => r.id);
+  const rpc = await fixture(t, {
+    id:"test.percentage", localize:value => ({...value}),
+    makeAccounts:({emit}) => ({
+      dispose(){},
+      open(){
+        emit({provider, rows, version:1});
+        return {provider, version:2, rows:rows.map(r => r.id==="cached" ? {...r,percent:5,state:"ready",cached:false} : r)};
+      },
+    }),
+  }, (name, list) => { if(name==="accounts") updates.push(list); });
+  const list = await rpc.accounts({provider});
+  assert.deepEqual(ids(updates[0]), ["free","full","cached","active","empty","unknown"]);
+  assert.deepEqual(ids(list), ["free","full","active","cached","empty","unknown"]);
+  assert.equal(list.rows[2].active,true);
+  assert.equal(rows[0].id,"unknown");
+});
+
 test("adding a read-only balance card cannot expose account actions", async t => {
   const provider = "usage-only";
   const calls = [];

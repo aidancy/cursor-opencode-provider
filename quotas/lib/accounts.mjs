@@ -2,6 +2,7 @@
 // credential IDs or login material. Preferences are local to this plugin.
 import { createHash, randomUUID } from "node:crypto";
 import { readActive, loginSubject } from "./providers.mjs";
+import { orderAccounts } from "../readings.mjs";
 
 export const FRESH_MS = 60_000;
 const integrations = new Map([["copilot", "github-copilot"], ["cursor", "cursor"], ["openai", "openai"]]);
@@ -213,14 +214,7 @@ export function createAccounts({ ctx, emit, boot, onSelected = () => {} }) {
   function snapshot(provider) {
     const s = lists.get(provider);
     if (!s || disposed) return fail("unsupported");
-    const amount = r => r?.unlimited ? Infinity : Number.isFinite(r?.remaining) ? r.remaining : -Infinity;
-    const items = [...s.items].sort((a, b) => {
-      const left = amount(a.reading), right = amount(b.reading);
-      if (left !== right) return right - left;
-      if (left === -Infinity && a.reading?.percent !== b.reading?.percent)
-        return (b.reading?.percent ?? -1) - (a.reading?.percent ?? -1);
-      return a.name.localeCompare(b.name, 'zh-CN');
-    });
+    const items = s.items;
     const pending = items.filter(e => e.loading);
     const times = items.map(e => e.reading?.readAt).filter(Number.isFinite);
     const cached = pending.map(e => e.reading?.readAt).filter(Number.isFinite);
@@ -231,7 +225,7 @@ export function createAccounts({ ctx, emit, boot, onSelected = () => {} }) {
       cachedSince: cached.length ? Math.min(...cached) : null,
     };
     const render = zh => ({ ...result, error: s.error ? errors[s.error][zh ? 1 : 0] : "",
-      rows: items.map(e => row(e, zh)) });
+      rows: orderAccounts(items.map(e => row(e, zh))) });
     return { ...render(false), zh: render(true) };
   }
 

@@ -336,6 +336,8 @@ OpenCode loads the terminal, Desktop and server entries from one package. With a
 
 Open the panel and select Grok Build, GitHub Copilot or ChatGPT. Pick a saved login or follow the host's sign-in prompt. Confirm the selected account before removing it. A switch changes the active OpenCode connection on this machine. An in-flight request can still finish on its original login. API keys and ChatGPT subscription allowances are separate. The public package reads OpenCode connections locally and has no account synchronization service.
 
+Within each card, unlimited accounts appear first, followed by the highest remaining percentage. Accounts without a reading appear last. Sorting leaves the active login and the order of the main cards unchanged. During a refresh, cached readings retain their colors and Desktop shows progress in the footer. Desktop follows the host's reduced motion setting when the list changes.
+
 | Command | Action |
 | --- | --- |
 | `/quota` | Refresh the readings |

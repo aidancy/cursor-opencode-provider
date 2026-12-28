@@ -221,7 +221,7 @@ test("terminal uses environment precedence, auto-cycle, explicit language and lo
   await tick()
   expect(t.dialog().title).toBe("Copilot accounts")
   expect(t.dialog().actions.map(a=>a.title)).toEqual(["Refresh","Pause or resume","Rename"])
-   expect(t.dialog().placeholder).toContain('Highest remaining quota first')
+   expect(t.dialog().placeholder).toContain('Highest remaining percentage first')
    expect(t.dialog().options.map(o=>o.title)).toEqual(["Example","Other"])
    expect(t.dialog().options[0].description).toBe("Extra")
    expect(t.dialog().options[1].description).toBe("Active")
