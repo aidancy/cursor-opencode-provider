@@ -2,8 +2,12 @@
 
 ## [Unreleased]
 
+## [0.16.4] - 2026-12-29
+
 ### Fixed
 
+- Background shell results can recover from a dropped connection after a read-only status check, a completed inline tool lookup or a completed wait. The original shell command runs once.
+- Retry messages in OpenCode now explain in Chinese what interrupted the request and why retries stopped. The saved message includes the available network and service error codes.
 - Cursor quota cards and account rows now use the team configured in `providers.cursor.headers["x-cursor-team-id"]`, so team accounts without a personal allowance show their allowance.
 
 ## [0.16.3] - 2026-12-28

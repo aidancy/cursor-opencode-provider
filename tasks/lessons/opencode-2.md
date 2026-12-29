@@ -255,7 +255,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   the model replied again. End the host step without a Run when every notice in
   it is settled, including a late notice saved by a settled tool replay. Open
   one again when the host retries a turn whose Run
-  failed (`endQuietShellWake`, `test/host-notes-run.test.ts`).
+  failed (`endQuietShellWake`, `test/host-notes-run.test.ts`). A later
+  background result can start a new turn with no trailing tool step. In
+  the disconnect fixture its tracked host id and completed observation
+  distinguished a repeatable notification from an unfinished call. The
+  rebuilt request held the result once, including a nonzero shell exit.
 - **A dead server reports no exit.** A job that died with it stayed `running`.
   Derive the end from the PID only for a restored view whose PID was alive here
   at registration, check for PID reuse, and never store it as the host's final

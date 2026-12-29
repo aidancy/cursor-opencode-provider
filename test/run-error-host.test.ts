@@ -1789,7 +1789,12 @@ describe("Run errors as the host sees them", () => {
       expect(APICallError.isInstance(failure)).toBe(true)
       expect(failure).toMatchObject({ statusCode, responseHeaders: { "x-should-retry": "false" } })
       const shown = JSON.parse(failure.responseBody!).error.message
-      expect(shown).toMatch(/Anthropic|refused|failed after 2 attempts/)
+      if (label === "a spent retry budget") {
+        expect(shown).toBe(failure.message)
+        expect(shown.replaceAll("\u2060", "")).toContain("已尝试 2 次，仍未完成请求。服务暂时不可用（unavailable）")
+      } else {
+        expect(shown).toMatch(/Anthropic|refused/)
+      }
 
       const generated = await Promise.resolve(model.doGenerate(call(`ses_generate_${label}`))).catch((caught: unknown) => caught)
       expect(APICallError.isInstance(generated)).toBe(true)
@@ -1884,6 +1889,7 @@ describe("Run errors as the host sees them", () => {
     const cause = (error as APICallError).cause
     expect(cause).toBeInstanceOf(CursorRetryExhaustedError)
     expect(cause).toMatchObject({ code: "resource_exhausted", cursorError: 41 })
+    expect((error as Error).message.replaceAll("\u2060", "")).toContain("服务端负载过高（resource_exhausted，Grok Build 41）")
     expect(runs).toBe(2)
   }, 30_000)
 
@@ -1900,7 +1906,8 @@ describe("Run errors as the host sees them", () => {
       isRetryable: true,
       responseHeaders: { "x-should-retry": "true" },
     })
-    expect((error as Error).message).not.toContain("automatic retry unsafe")
+    expect((error as Error).message).toContain("在保存进度前中断了回复")
+    expect((error as Error).message).not.toContain("已停止自动重试")
     const cause = (error as APICallError).cause
     expect(cause).toMatchObject({ hostRetryable: true, transient: false, replaySafe: false, code: "unavailable" })
     expect(runs).toBe(1)
@@ -1955,13 +1962,13 @@ describe("retry limits across OpenCode calls", () => {
         setupAttempts.push({
           i,
           isRetryable: error?.isRetryable ?? null,
-          mentionsVisibleOutput: String(error?.message ?? "").includes("after visible output"),
+          openingFailed: String(error?.message ?? "").includes("未能发起请求"),
         })
       }
       expect(setupAttempts).toEqual(Array.from({ length: 10 }, (_, i) => ({
         i,
         isRetryable: true,
-        mentionsVisibleOutput: false,
+        openingFailed: true,
       })))
       expect(await attempt()).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
       expect(renewals).toBe(11)

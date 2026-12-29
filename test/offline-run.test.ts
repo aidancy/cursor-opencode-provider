@@ -170,7 +170,11 @@ it("leaves a refused connection while opening to the host retry", async () => {
     calls++
     throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:443"), { code: "ECONNREFUSED" })
   }, async (model) => {
-    await expect(model.doStream(call())).rejects.toThrow("the Run could not start")
+    await expect(model.doStream(call())).rejects.toMatchObject({
+      isRetryable: true,
+      responseHeaders: { "x-should-retry": "true" },
+      message: expect.stringContaining("未能发起请求。连接被拒绝（ECONNREFUSED）"),
+    })
   })
   expect(calls).toBe(1)
   expect(runs).toBe(0)

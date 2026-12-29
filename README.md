@@ -20,6 +20,10 @@ This project is an enhanced and fixed version of [oakimov/cursor-opencode-provid
 
 ## What's new
 
+**0.16.4**
+
+- A connection drop while receiving a background command's result can recover automatically after a terminal status check or a completed tool lookup. The plugin retries the notification and leaves the command alone. [Retry messages](docs/opencode-2.md#network-interruptions) now explain the failure in Chinese and include available error codes.
+
 **0.11.0**
 
 - **Native media, built in.** PDFs, pasted images and short videos reach the model the way the Grok Build client sends them. See [Native media](#native-media).

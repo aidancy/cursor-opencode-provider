@@ -12,6 +12,7 @@ import {
   hostFacingError,
   hostRetryError,
   noProgressResumeError,
+  retryFailureCause,
   retrySuppressedError,
   sanitizeHostTerminalMessage,
   toCursorProviderError,
@@ -71,11 +72,100 @@ describe("Cursor provider errors", () => {
     const failed = new CursorProtocolError("private detail", { code: "CURSOR_HELD_QUEUE_LIMIT", retryable: false })
     expect((await response(failed)).message).toContain("Check completed tools")
     expect((await response(retrySuppressedError(cursorHttpError("request", 503), "after a tool", 1, 3))).message)
-      .toContain("automatic retry")
+      .toContain("已停止自动重试")
     const retry = hostFacingError(hostRetryError(new CursorTransportError("interrupted"))) as APICallError
     expect(retry.responseBody).toBeUndefined()
     expect(retry.statusCode).toBeUndefined()
     expect(retry.responseHeaders?.["x-should-retry"]).toBe("true")
+  })
+
+  it("keeps the real upstream status and cause chain on all retry stops without exposing private text", async () => {
+    const raw = new Error("HTTP 503 private-fixture")
+    const cause = toCursorProviderError(raw)
+    expect(cause.cause).toBe(raw)
+    for (const [failure, hint] of [
+      [retrySuppressedError(cause, "private-fixture", 2, 4), "第 2 次尝试"],
+      [noProgressResumeError(cause, 2), "已尝试恢复 2 次"],
+      [new CursorRetryExhaustedError(4, cause), "已尝试 4 次"],
+    ] as const) {
+      const host = hostFacingError(failure)
+      expect(failure.cause).toBe(cause)
+      expect(host.message).toBe((await response(failure)).message)
+      expect(host.message).toContain(hint)
+      expect(host.message.replaceAll("\u2060", "")).toContain("HTTP 503")
+      expect(host.message).not.toMatch(/private-fixture|HTTP 400|503|已执行/)
+    }
+  })
+
+  it("identifies the failed phase and a nested socket failure without rearming host retries", async () => {
+    const socket = Object.assign(new Error("private-fixture"), { code: "ECONNRESET" })
+    const cause = new CursorTransportError("private-fixture", { transient: true, replaySafe: false, cause: socket })
+    for (const [reason, stage] of [
+      ["while opening the Run", "发送请求"],
+      ["while opening the replacement Run", "重新连接"],
+      ["while delivering a background shell result", "处理后台命令结果"],
+      ["after visible output or stateful server activity", "接收回复"],
+    ] as const) {
+      const { message } = await response(retrySuppressedError(cause, reason, 1, 3))
+      expect(message).toContain(stage)
+      expect(message).toContain("核对工具记录")
+      expect(message.replaceAll("\u2060", "")).toContain("连接被重置（ECONNRESET）")
+      expect(message).not.toMatch(/private-fixture|ECONNRESET|HTTP 400/)
+    }
+  })
+
+  it("renders only verified diagnostic fields and distinguishes timeouts, load and upstream errors", async () => {
+    expect(retryFailureCause(cursorGrpcError("request", 14))).toBe("服务暂时不可用（gRPC 14）")
+    expect(retryFailureCause(cursorGrpcError("request", "DEADLINE-EXCEEDED"))).toContain("服务端处理超时")
+    expect(retryFailureCause(cursorGrpcError("request", 8, { cursorError: 41 }))).toContain("服务端负载过高")
+    expect(retryFailureCause(cursorGrpcError("request", 8, { cursorError: 57 }))).toContain("上游模型服务出错")
+    expect(retryFailureCause(cursorGrpcError("request", 8, { cursorError: 9 }))).toContain("请求频率或用量受限")
+    const timeout = new CursorTransportError("private-fixture", { code: "CURSOR_SEMANTIC_IDLE_TIMEOUT", transient: true, replaySafe: true })
+    expect(retryFailureCause(timeout)).toContain("等待模型回复超时")
+    for (const code of ["constructor", "private-fixture"]) {
+      const cause = cursorGrpcError("private-fixture", code, { code })
+      const { message } = await response(new CursorRetryExhaustedError(2, cause))
+      expect(message).toContain("没有可识别的错误码")
+      expect(message).not.toMatch(/private-fixture|constructor|400/)
+    }
+  })
+
+  it("distinguishes the transport failure from the reason replay could repeat work", async () => {
+    const cause = cursorGrpcError("private-fixture", "unavailable", { code: "capacity_limit" })
+    for (const [barrier, detail] of [
+      ["non-control-exec", "无法确认工具是否已执行"],
+      ["display-tool-lifecycle", "无法确认工具是否已执行"],
+      ["stateful-interaction", "无法确认新消息或操作结果是否已保存"],
+      ["unknown-or-malformed-frame", "收到了无法识别的响应"],
+      ["frame-event-overflow", "响应记录过多"],
+    ] as const) {
+      const error = retrySuppressedError(cause, "after visible output or stateful server activity", 2, 3, barrier)
+      const { message } = await response(error)
+      expect(message).toContain(detail)
+      expect(message.replaceAll("\u2060", "")).toContain("服务暂时繁忙或容量受限（capacity_limit，gRPC unavailable）")
+      expect(message).not.toMatch(/private-fixture|unavailable|HTTP 400|工具已经执行/)
+    }
+  })
+
+  it("retains inner resets and local timeout intervals without printing transport addresses", () => {
+    const reset = new CursorTransportError("private-fixture", {
+      transient: true, replaySafe: true, code: "ERR_HTTP2_STREAM_CANCEL", rstCode: 8,
+    })
+    const blocked = new CursorTransportError("private-fixture", {
+      transient: false, replaySafe: false, code: "CURSOR_WRITE_BACKPRESSURE", cause: reset,
+    })
+    const failure = retrySuppressedError(blocked, "while opening the Run", 1, 2)
+    expect(retryFailureCause(failure)).toBe("响应流被取消（CURSOR_WRITE_BACKPRESSURE，ERR_HTTP2_STREAM_CANCEL，HTTP/2 RST 8）")
+    const timeout = new CursorTransportError("Cursor Run sent no frames for 600000ms", {
+      code: "CURSOR_SEMANTIC_IDLE_TIMEOUT", transient: true, replaySafe: true,
+    })
+    expect(retryFailureCause(new CursorRetryExhaustedError(2, timeout))).toBe("等待模型回复超时（CURSOR_SEMANTIC_IDLE_TIMEOUT，600 秒）")
+    const connect = new CursorTransportError("HTTP/2 connect to https://private-fixture timed out after 15000ms")
+    expect(retryFailureCause(connect)).toBe("网络连接超时（15 秒）")
+    const offline = new CursorTransportError("Grok Build stayed unreachable for 2 minutes", {
+      transient: true, replaySafe: true, code: "ENETUNREACH", cause: new CursorTransportError("AvailableModels network request failed"),
+    })
+    expect(retryFailureCause(offline)).toBe("网络不可达（已离线 2 分钟，ENETUNREACH，AvailableModels）")
   })
 
   it("classifies auth, server, and transport failures without response payloads", () => {
@@ -460,6 +550,11 @@ describe("Cursor provider errors", () => {
       responseHeaders: { "x-should-retry": "true", "retry-after-ms": "1500" },
     })
     expect((host as APICallError).cause).toBe(failure)
+    expect(host.message).toContain("在保存进度前中断了回复")
+    const opening = hostFacingError(hostRetryError(cursorHttpError("private-fixture", 503), true))
+    expect(opening.message).toContain("未能发起请求")
+    expect(opening.message).toContain("HTTP 503")
+    expect(opening.message).not.toContain("private-fixture")
   })
 
   it("ends the turn after resumes that made no progress, as Cursor CLI does", () => {
@@ -467,6 +562,6 @@ describe("Cursor provider errors", () => {
     const host = hostFacingError(noProgressResumeError(cause, 2))
     expect(APICallError.isInstance(host)).toBe(true)
     expect(host).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
-    expect(host.message).toContain("2 resume attempts made no progress")
+    expect(host.message).toContain("已尝试恢复 2 次")
   })
 })

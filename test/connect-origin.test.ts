@@ -625,7 +625,7 @@ describe("explicit agent Run host overrides", () => {
         model.doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
         } as LanguageModelV3CallOptions),
-      ).rejects.toThrow("GetServerConfig network request failed")
+      ).rejects.toThrow("获取服务地址时网络请求失败（GetServerConfig）")
     } finally {
       globalThis.fetch = realFetch
       resetClientVersionCache()
