@@ -1,0 +1,26 @@
+CHANGELOG.md
+  h_89b23db254f257 5-8
+quotas/checks/accounts.mjs
+  h_89b23db254f257 32,46,78,230-245
+quotas/checks/providers.mjs
+  h_89b23db254f257 168-190
+quotas/checks/server.mjs
+  h_89b23db254f257 45,50,56,64,71-73,75,97-135
+quotas/lib/accounts.mjs
+  h_89b23db254f257 4,243-246,250,262
+quotas/lib/providers.mjs
+  h_89b23db254f257 34-49,192-195
+quotas/server.js
+  h_89b23db254f257 12,28
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9e24480dd27e21b05e5faf48e6f97ef4270280e8",
+  "prompts": {},
+  "humans": {
+    "h_89b23db254f257": {
+      "author": "wangcy33 <wangcy33@lenovo.com>"
+    }
+  }
+}
