@@ -1,0 +1,21 @@
+quotas/checks/server.mjs
+  s_8c0220e7022a9d::t_22ac937e5924d6 101-102
+quotas/checks/providers.mjs
+  s_8c0220e7022a9d::t_a4adceece8c861 172-173
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a5c6ef389946c5d06b8317d5e5b59564a4f0a1dc",
+  "prompts": {},
+  "sessions": {
+    "s_8c0220e7022a9d": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d3fd1eab8ffdgUqipQgZ6fHePc",
+        "model": "GLM-5.3"
+      },
+      "human_author": "wangcy33 <wangcy33@lenovo.com>"
+    }
+  }
+}
