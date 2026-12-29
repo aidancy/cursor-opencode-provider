@@ -1326,6 +1326,70 @@ describe("host notes through a full provider Run", () => {
     }
   }, 30_000)
 
+  it.each(["terminal", "catalog", "untracked", "unfinished", "opaque", "mixed"] as const)(
+    "recovers only a tracked shell result interrupted during observation (%s)", async (scenario) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-shell-return-"))
+      cacheHttp2SessionForTests(ORIGIN, client)
+      try {
+        const sessionKey = `ses_background_result_${scenario}`
+        const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root })
+          .languageModel("composer-2.5")
+        const initial: Prompt = [{ role: "user", content: [{ type: "text", text: "Start the job." }] }]
+        onRun = (run, message) => {
+          if (message.run_request) endTurn(run, "Ready.")
+        }
+        await collect(model, initial, sessionKey)
+        const command = 'echo "status"\nexit 1'
+        trackNativeShellNotice({ sessionKey, shellId: 7, command, hostShellId: scenario === "untracked" ? "sh_other" : "sh_r" })
+        const note = `<background-result kind="shell" id="sh_r" state="completed" command="${command}">\nRESULT-771\n\nExit code: 1\n</background-result>`
+        const prompt: Prompt = [...initial, { role: "assistant", content: [{ type: "text", text: "Ready." }] },
+          { role: "user", content: [{ type: "text", text: note }] }]
+        if (scenario === "mixed") prompt.push({ role: "user", content: [{ type: "text", text: "Start another job." }] })
+        let attempts = 0
+        let reads = 0
+        onRun = (run, message) => {
+          if (message.run_request) {
+            if (++attempts > 1) return endTurn(run, "Received.")
+            if (scenario === "catalog" || scenario === "unfinished") {
+              const args = { server: "opencode", tool_name: "read" }
+              run.send({ interaction_update: { tool_call_started: { call_id: "lookup", tool_call: {
+                get_mcp_tools_tool_call: { args },
+              } } } })
+              if (scenario === "catalog") run.send({ interaction_update: { tool_call_completed: { call_id: "lookup", tool_call: {
+                get_mcp_tools_tool_call: { args, result: { success: { content: "read a file" } } },
+              } } } })
+              return run.end("unavailable")
+            }
+            const env = sessionManager.findOpenByOpenCodeSessionId(sessionKey)!.requestContext.env as { project_folder: string }
+            run.send({ exec_server_message: { id: 8, read_args: { path: path.join(env.project_folder, "terminals", "7.txt") } } })
+          } else if (message.exec_client_message?.id === 8) {
+            reads++
+            if (scenario === "opaque") run.send({ interaction_update: { user_message_appended: {} } })
+            run.end("unavailable")
+          }
+        }
+        const result = collect(model, prompt, sessionKey)
+        if (scenario === "terminal" || scenario === "catalog") {
+          const parts = await result
+          expect(textOf(parts)).toBe("Received.")
+          expect(parts.some(part => part.type === "tool-call")).toBe(false)
+          expect(attempts).toBe(2)
+          const action = runs.at(-1)!.received[0]!.run_request.action.user_message_action
+          expect(seedText(action).split("RESULT-771")).toHaveLength(2)
+        } else {
+          const failure = await result.then(() => undefined, error => error as APICallError)
+          expect(failure?.isRetryable).toBe(false)
+          expect(failure?.message).toContain("已停止自动重试")
+          expect(failure?.message.replaceAll("\u2060", "")).toContain("unavailable")
+          if (scenario === "unfinished" || scenario === "opaque") expect(failure?.message).toContain("处理后台命令结果")
+          if (scenario === "opaque") expect(failure?.message).toContain("收到了无法识别的响应")
+          expect(attempts).toBe(1)
+        }
+        expect(reads).toBe(["catalog", "unfinished"].includes(scenario) ? 0 : 1)
+      } finally { fs.rmSync(root, { recursive: true, force: true }) }
+    }, 15_000,
+  )
+
   it("opens a Run again when the host retries a wake whose Run failed", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-wake-retry-"))
     cacheHttp2SessionForTests(ORIGIN, client)

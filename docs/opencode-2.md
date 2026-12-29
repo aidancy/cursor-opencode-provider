@@ -164,6 +164,20 @@ Name-resolution and routing outages wait inside the provider under the
 even before a Run opens or while its replacement cannot connect. Another
 session's Stop does not cancel this turn.
 
+When a tracked background command finishes, OpenCode can wake an idle session
+just to report the result. The plugin checks a reused connection before sending
+the notice. If the connection drops after only a local terminal poll, a completed
+inline tool lookup or a completed sleep or timed-out wait, it can send the
+notice again from history. This uses the existing retry budget. The shell's
+exit code belongs to its result, even when nonzero. The plugin does not run
+the command again to recover the result.
+
+If a tool may have run or the service sent an unrecognized response, the saved
+message explains in Chinese why automatic retries stopped. It includes the
+attempt number and available details such as the socket error, HTTP status,
+gRPC code or HTTP/2 reset code. For example, `ECONNRESET` means the connection
+was reset. Check the tool's recorded result before continuing unfinished work.
+
 ## Install
 
 In `opencode.json(c)`, add the npm package to `plugins`. This loads `./server` and `./tui`:

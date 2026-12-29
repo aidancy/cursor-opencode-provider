@@ -171,6 +171,8 @@ export class AttemptReplaySafety {
   private stateful = false
   /** A barrier of this attempt that a history rebuild cannot look past. */
   private otherBarrier = false
+  private emittedOutput = false
+  private readonly inherited: boolean
   /** This attempt's execs, each such a barrier until it proves to be a spill write. */
   private readonly barrierExecs = new Set<unknown>()
 
@@ -179,6 +181,7 @@ export class AttemptReplaySafety {
     private readonly state: ReplaySafetyState = {},
   ) {
     this.stateful = state.statefulBarrier !== undefined
+    this.inherited = this.stateful
   }
 
   /** `execId` names the exec of a `non-control-exec` barrier. */
@@ -290,9 +293,13 @@ export class AttemptReplaySafety {
 
   private mark(reason: ReplayBarrierReason, historyRepresentable: boolean, detail?: string, checkedAtRebuild = false): void {
     if (!checkedAtRebuild) this.otherBarrier = true
+    if (OUTPUT_ONLY_BARRIERS.has(reason)) this.emittedOutput = true
     if (!OUTPUT_ONLY_BARRIERS.has(reason)) {
       this.stateful = true
-      this.state.statefulBarrier ??= reason
+      // Report the first opaque event ahead of an earlier, accounted-for poll.
+      if (!this.state.statefulBarrier || (!historyRepresentable && !this.state.historyRebaseUnsafe)) {
+        this.state.statefulBarrier = reason
+      }
       if (!historyRepresentable) this.markHistoryUnsafe(detail ? `${reason} ${detail}` : reason)
     }
     if (this.barrierReason) return
@@ -300,7 +307,25 @@ export class AttemptReplaySafety {
     trace(`replay barrier: reason=${reason} sessionId=${this.sessionId}`)
   }
 
-  applyTo(failure: CursorProviderError): CursorProviderError {
+  // Only the result notification will be sent again. Terminal polls were
+  // answered locally, and completed inline lookups/waits ran no host tool.
+  // A regular tool step still needs its own complete result history.
+  private observedOnly(): boolean {
+    const state = this.state
+    if (this.inherited || this.emittedOutput || state.historyRebaseUnsafe || state.appendedInjections?.length) return false
+    const execs = state.execs ?? []
+    return this.barrierExecs.size === execs.length
+      && execs.every(exec => exec.sessionId === this.sessionId && this.barrierExecs.has(exec.id) && exec.answer === "terminal-read")
+      && (state.announcedCalls ?? []).every(id =>
+        state.catalogCalls?.[id] === "completed" || state.waitCalls?.[id]?.completed === true)
+      && !!(execs.length || state.announcedCalls?.length)
+  }
+
+  applyTo(failure: CursorProviderError, shellWake = false): CursorProviderError {
+    if (shellWake && failure.transient && failure.replaySafe && this.observedOnly()) {
+      trace(`recovery: shell-result observation-only sessionId=${this.sessionId}`)
+      return failure
+    }
     failure.replaySafe = this.barrierReason === undefined && !this.stateful && failure.replaySafe
     if (this.barrierReason) {
       failure.replayBarrier = this.stateful ? "stateful" : "output-only"

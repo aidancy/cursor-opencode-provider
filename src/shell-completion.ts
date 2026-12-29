@@ -418,6 +418,12 @@ function nativeWatchForNote(sessionKey: string, note: string): ShellCompletionWa
   )
 }
 
+/** Match the host id registered for this session, independent of command text and exit code. */
+export function trackedShellResult(sessionKey: string, note: string): boolean {
+  const watch = nativeWatchForNote(sessionKey, note)
+  return !!watch && (watch.phase === "watching" || (watch.phase === "reported" && !watch.quiet))
+}
+
 /**
  * Whether an idle session can take this notice without a model turn: "drop"
  * when the model needs nothing more, "defer" when it can wait for the next

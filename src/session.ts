@@ -276,6 +276,8 @@ export type CursorSession = {
   unacknowledgedHostResults?: Array<{ callId?: string; afterFrame: number }>
   /** Stateful replay barriers survive host tool-step boundaries on this Run. */
   replaySafety?: ReplaySafetyState
+  /** An idle host supplied only the results of its own tracked background shells. */
+  backgroundShellWake?: boolean
   /** Steers and host notes this Run injected whose echo has not arrived yet. */
   injections?: RunInjection[]
   /** A delivered plan result refused execution; terminate this Run without continuing. */

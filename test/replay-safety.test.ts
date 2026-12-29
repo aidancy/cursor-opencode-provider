@@ -41,6 +41,31 @@ const getBlob = lengthDelimited(2, Uint8Array.from(lengthDelimited(1, new TextEn
 const span = lengthDelimited(4, Uint8Array.from(lengthDelimited(1, new TextEncoder().encode("trace"))))
 const kv = { id: 7, get_blob_args: { blob_id: new TextEncoder().encode("blob") } }
 
+describe("background shell observations", () => {
+  it.each(["poll", "wait", "ordinary", "unconfirmed", "inherited", "output", "host", "duplicate", "steer", "unfinished-wait"] as const)(
+    "does not turn an unsafe %s into a repeatable shell notice", (scenario) => {
+      const safety = new AttemptReplaySafety("wake", scenario === "inherited" ? { statefulBarrier: "non-control-exec" } : {})
+      if (scenario === "wait" || scenario === "unfinished-wait") {
+        safety.recordToolLifecycle({ kind: "started", callId: "sleep", waitArgs: "pause" })
+        if (scenario === "wait") safety.recordToolLifecycle({ kind: "completed", callId: "sleep", waitArgs: "pause" })
+      } else {
+        safety.markBarrier("non-control-exec", 1)
+        safety.recordExec(1)
+        safety.recordProviderAnswer(1, "terminal-read")
+      }
+      if (scenario === "output") safety.markBarrier("visible-text")
+      if (scenario === "steer") safety.recordAppendedMessage({ kind: "steer", injectionId: "x" })
+      if (scenario === "host") {
+        safety.markBarrier("non-control-exec", 2)
+        safety.recordExec(2)
+      }
+      if (scenario === "duplicate") safety.recordExec(1)
+      const failure = new CursorTransportError("reset", { transient: true, replaySafe: scenario !== "unconfirmed" })
+      expect(safety.applyTo(failure, scenario !== "ordinary").replaySafe).toBe(scenario === "poll" || scenario === "wait")
+    },
+  )
+})
+
 describe("late search cancellation", () => {
   it("accepts only an isolated abort with a single optional uint32", () => {
     // Captured layouts from #286. No local message encoder involved.

@@ -431,6 +431,7 @@ import {
   reportImportedShellNotices,
   markShellCompletionSeen,
   quietShellNotice,
+  trackedShellResult,
   rememberAwaitShell,
   releaseAwaitShellCall,
   resetShellCompletionsForTests,
@@ -2969,9 +2970,10 @@ export async function pumpWithRecovery(input: {
         trace(`recovery: suppressed hostSessionId=${pumpedSession.openCodeSessionId} sessionId=${pumpedSession.sessionId}`)
         throw retrySuppressedError(
           failure,
-          "after visible output or stateful server activity",
+          pumpedSession.backgroundShellWake ? "while delivering a background shell result" : "after visible output or stateful server activity",
           attempt + 1,
           maxRecoveries + 1,
+          pumpedSession.replaySafety?.statefulBarrier,
         )
       }
       reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
@@ -3219,7 +3221,7 @@ async function openRunWithRequest(
     requestedAt: number
     readIdleMs?: number
     preserveLostRequest?: boolean
-    /** A compaction's Run: its connection is pinged and it is never sent again below its caller. */
+    /** Verify a pooled connection first so only this caller owns the retry budget. */
     verifiedConnection?: boolean
   },
 ): Promise<BidiStream> {
@@ -3497,6 +3499,10 @@ async function startSession(
     }
   }
   const ordinary = !isCompaction && !ephemeralRun && !sessionGenerate
+  // A shell may return long after the previous turn went idle. Verify the
+  // connection before sending its notice, including on a reused proxy tunnel.
+  const backgroundShellWake = !!sessionKey && ordinary && allowTools
+    && !!shellWakeNotes(prompt)?.every(note => trackedShellResult(sessionKey, note))
   const rawLiveTurn = ordinary && !resuming ? liveUserTurn(prompt) : undefined
   const hasLiveUser = rawLiveTurn && prompt.slice(rawLiveTurn.start).some(m => m.role === "user" && !hostTailNote(m))
   const waiting = sessionKey && ordinary && !resuming && peekLostRequest(sessionKey)?.unsent
@@ -4019,7 +4025,7 @@ async function startSession(
     stoppedWithSessionId: lifecycle || sessionGenerate ? undefined : sessionKey,
     requestedAt,
     preserveLostRequest: isCompaction || ephemeralRun,
-    verifiedConnection: isCompaction,
+    verifiedConnection: isCompaction || backgroundShellWake,
   })
   const stream = await openRun(token).catch(async (error: unknown) => {
     // Cursor refused the token while the request uploaded, so it acted on none of it.
@@ -4041,6 +4047,7 @@ async function startSession(
 
   const billingCost = cursorRunCost(cursorModelId, parameterValues)
   const session: CursorSession = {
+    backgroundShellWake,
     billing: {
       // Title and other ephemeral Runs settle within themselves.
       key: !ephemeralRun && sessionKey ? sessionKey : `run:${runId}`,
@@ -4159,7 +4166,7 @@ async function startSession(
       stoppedWithSessionId: session.stoppedWithSessionId ?? session.openCodeSessionId,
       requestedAt: session.requestedAt ?? session.createdAt,
       preserveLostRequest: isCompaction || ephemeralRun,
-      verifiedConnection: isCompaction,
+      verifiedConnection: isCompaction || backgroundShellWake,
     })
     abortIfNeeded(signal, next)
     session.heartbeatCancel?.()
@@ -6547,6 +6554,11 @@ function unansweredUserText(
   }).join("\n\n")
 }
 
+function shellWakeNotes(prompt: LanguageModelV3CallOptions["prompt"]): string[] | undefined {
+  const { end, notes, media } = liveTail(prompt)
+  return notes.length > 0 && media.length === 0 && prompt[end - 1]?.role === "assistant" ? notes : undefined
+}
+
 /**
  * OpenCode 2 wakes an idle session for each background completion. When no
  * notice in the turn needs the model, a Run would hold an empty user message,
@@ -6557,9 +6569,8 @@ async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promi
   const { prompt } = callOptions
   if (!sessionKey || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
     || !computeAllowTools(extractTools(callOptions).length, callOptions.toolChoice)) return false
-  const { end, notes, media } = liveTail(prompt)
-  if (notes.length === 0 || media.length > 0 || prompt[end - 1]?.role !== "assistant"
-    || notes.some((note) => !quietShellNotice(sessionKey, note))) return false
+  const notes = shellWakeNotes(prompt)
+  if (!notes || notes.some((note) => !quietShellNotice(sessionKey, note))) return false
   const conversationId = peekConversationId(sessionKey)
   if (detectForeignHistory({ sessionKey, conversationId, prompt })) return false
   if (notes.every((note) => quietShellNotice(sessionKey, note) === "drop")) return true
@@ -6919,7 +6930,9 @@ export async function pump(
       failure.checkpointUnusable = true
       return failure
     }
-    return replaySafety.applyTo(failure)
+    return replaySafety.applyTo(failure, session.backgroundShellWake && !session.hostInterrupted
+      && !session.pending.size && !session.unacknowledgedHostResults?.length
+      && !session.checkpointRevokedByHostResult && !session.injections?.length)
   }
   const access = turnAccess(session)
   const { names: advertisedToolNames, hostNames: advertisedToolNameSet } = access
