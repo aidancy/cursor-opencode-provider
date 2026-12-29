@@ -443,7 +443,7 @@ describe("a side request whose Run is replaced", () => {
       // Let the loopback server deliver its refusal before entering the matcher.
       const error = await streamParts(root, { prompt: withResult(prompt, call, "ok"), tools: parentTools,
         toolChoice: { type: "none" } }, 2).catch((reason: unknown) => reason)
-      expect(error).toMatchObject({ message: expect.stringContaining("failed after 2 attempts") })
+      expect(error).toMatchObject({ isRetryable: false, message: expect.stringContaining("已尝试 2 次") })
       expect(requests).toHaveLength(3)
     } finally {
       if (endless === undefined) delete process.env.CURSOR_ENDLESS_RETRIES

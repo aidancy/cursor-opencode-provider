@@ -1,4 +1,5 @@
 import { APICallError } from "@ai-sdk/provider"
+import type { ReplayBarrierReason } from "./replay-safety.js"
 
 export type CursorErrorOrigin =
   | "local-cancel"
@@ -150,11 +151,6 @@ function terminalResponseMessage(error: CursorProviderError, status: number): st
   if (error instanceof CursorContentRefusalError) {
     return "Grok Build refused the request: The provider refused to serve this request based on the content"
   }
-  if (error instanceof CursorRetryExhaustedError) return `Grok Build Run failed after ${error.attempts} attempts. Check the connection and provider status.`
-  if (/; automatic retry unsafe \(attempt \d+\/\d+\)$/.test(message)) {
-    return "Grok Build stopped because an automatic retry could repeat work. Check completed tools before continuing."
-  }
-  if (/^Grok Build Run stopped after \d+ resume attempts made no progress; send a message to continue from the last saved state$/.test(message)) return message
   if (code === "CURSOR_FRAME_SIZE_LIMIT" && /^Cursor Run frame exceeds the \d{1,12}-byte limit$/.test(message)) return message
   if (code === "CURSOR_INBOUND_LIMIT" || code === "CURSOR_HELD_QUEUE_LIMIT" || code === "CURSOR_FRAME_SIZE_LIMIT") {
     return "Grok Build exceeded the response buffer limit. Check completed tools before continuing."
@@ -198,7 +194,7 @@ export function hostFacingError(error: unknown): Error {
   const auth = error instanceof CursorAuthError
   if (!auth && error instanceof CursorProviderError && error.hostRetryable) {
     return new APICallError({
-      message: error.message,
+      message: retryMessage(error) ?? `Grok Build 请求中断。${retryFailureCause(error)}。可自动重试。`,
       url: "cursor://agent.v1.AgentService/Run",
       requestBodyValues: {},
       responseHeaders: {
@@ -214,9 +210,10 @@ export function hostFacingError(error: unknown): Error {
   const status = auth ? (error.statusCode === 403 ? 403 : 401) : refused ? 400 : statusForConnectCode(error)
   // OpenCode 2.6.6 packages/core/src/aisdk.ts failure() builds a Response
   // from responseBody before data. Keep the content-filter code in both.
-  const message = sanitizeHostTerminalMessage(terminalResponseMessage(error, status))
+  const retry = retryMessage(error)
+  const message = retry ? escapeRetryPatterns(retry) : sanitizeHostTerminalMessage(terminalResponseMessage(error, status))
   return new APICallError({
-    message: auth || refused ? message : sanitizeHostTerminalMessage(error.message),
+    message: auth || refused || retry ? message : sanitizeHostTerminalMessage(error.message),
     url: "cursor://agent.v1.AgentService/Run",
     requestBodyValues: {},
     statusCode: status >= 500 ? NON_RETRYABLE_SERVER_STATUS : status,
@@ -356,13 +353,18 @@ const WORD_JOINER = "\u2060"
  * gRPC/HTTP code on structured fields (`code`, `grpcStatus`).
  */
 export function sanitizeHostTerminalMessage(message: string): string {
-  let text = message
+  const text = message
     .replace(/\bresource[_\s-]?exhausted\b/gi, "capacity_limit")
     .replace(/\bservice[_\s-]?unavailable\b/gi, "capacity_limit")
     .replace(/\bunavailable\b/gi, "capacity_limit")
     .replace(/\boverloaded\b/gi, "capacity_limit")
     .replace(/\bretry exhausted\b/gi, "retries finished")
     .replace(/\bexhausted\b/gi, "finished")
+  return escapeRetryPatterns(text)
+}
+
+// Keep the spelling of known diagnostic codes in a localized retry message.
+function escapeRetryPatterns(text: string): string {
   // A joiner can add a `\b` boundary, so repeat until nothing matches.
   for (let pass = 0; pass < 4; pass++) {
     let changed = false
@@ -396,12 +398,7 @@ export class CursorRetryExhaustedError extends CursorProviderError {
         transient: false,
         replaySafe: false,
         retryable: false,
-        statusCode: last.statusCode,
-        grpcStatus: last.grpcStatus,
-        rstCode: last.rstCode,
-        code: last.code,
-        cursorError: last.cursorError,
-        retryAfterMs: last.retryAfterMs,
+        ...errorDiagnostics(last),
         cause: last,
       },
     )
@@ -470,7 +467,7 @@ export function isAuthGrpcStatus(status: number | string): boolean {
 export function cursorHttpError(
   operation: string,
   statusCode: number,
-  diagnostics: Omit<CursorErrorDiagnostics, "statusCode"> = {},
+  diagnostics: Omit<CursorErrorDiagnostics, "statusCode"> & { cause?: unknown } = {},
 ): CursorProviderError {
   if (statusCode === 401 || statusCode === 403) {
     // A rejected credential means the server did no work: replaying with a
@@ -531,7 +528,7 @@ export function toCursorProviderError(
 
   const httpStatus = /\bHTTP\s+(\d{3})\b/i.exec(message)?.[1]
   if (httpStatus) {
-    const failure = cursorHttpError("Grok Build request failed with", Number(httpStatus), { code })
+    const failure = cursorHttpError("Grok Build request failed with", Number(httpStatus), { code, cause: error })
     failure.replaySafe = options.replaySafe && failure.replaySafe
     return failure
   }
@@ -561,6 +558,152 @@ function errorDiagnostics(cause: CursorProviderError): CursorErrorDiagnostics {
   return { statusCode, grpcStatus, rstCode, code, cursorError, retryAfterMs }
 }
 
+const retryCauses: Readonly<Record<string, string>> = {
+  CURSOR_AGENT_URL_TIMEOUT: "获取服务地址超时",
+  CURSOR_AVAILABLE_MODELS_TIMEOUT: "获取模型列表超时",
+  CURSOR_MODEL_READINESS_TIMEOUT: "等待模型就绪超时",
+  CURSOR_RUN_REPLY_FAILED: "向服务端发送结果失败",
+  CURSOR_SEMANTIC_IDLE_TIMEOUT: "等待模型回复超时",
+  CURSOR_READ_IDLE_TIMEOUT: "读取响应超时",
+  CURSOR_STREAM_CLOSED_EARLY: "回复还没结束，连接就已关闭",
+  CURSOR_WRITE_BACKPRESSURE: "发送数据时连接阻塞",
+  CURSOR_PROXY_CONNECT_FAILED: "无法连接代理",
+  CURSOR_PROXY_CONNECT_REJECTED: "代理拒绝连接",
+  CURSOR_PROXY_TLS_FAILED: "代理安全连接失败",
+  CURSOR_PROXY_ABORTED: "代理连接中断",
+  ECONNRESET: "连接被重置",
+  ECONNREFUSED: "连接被拒绝",
+  ENETUNREACH: "网络不可达",
+  EHOSTUNREACH: "无法连接目标主机",
+  EPIPE: "连接已关闭，发送失败",
+  ETIMEDOUT: "网络连接超时",
+  ENOTFOUND: "域名解析失败",
+  EAI_AGAIN: "域名解析暂时失败",
+  ERR_HTTP2_STREAM_CANCEL: "响应流被取消",
+  ERR_HTTP2_STREAM_ERROR: "响应流异常中断",
+  ERR_HTTP2_GOAWAY_SESSION: "服务端已停止接收新请求",
+  ERR_HTTP2_SESSION_ERROR: "HTTP/2 连接异常中断",
+  NGHTTP2_INTERNAL_ERROR: "HTTP/2 连接内部错误",
+  internal: "服务端内部错误",
+  unavailable: "服务暂时不可用",
+  capacity_limit: "服务暂时繁忙或容量受限",
+  deadline_exceeded: "服务端处理超时",
+  resource_exhausted: "服务端资源或请求额度受限",
+  permission_denied: "服务端拒绝访问",
+  unauthenticated: "身份验证失败",
+}
+
+/** Only known codes and bounded numeric fields may enter a saved session.
+ * The transport sometimes wraps the socket error without copying its code. */
+export function retryFailureCause(error: CursorProviderError): string {
+  let { statusCode, grpcStatus, rstCode, cursorError } = error
+  const info: string[] = []
+  let reason: string | undefined
+  let waitMs: number | undefined
+  let source: unknown = error
+  for (let depth = 0; depth < 8 && source && typeof source === "object"; depth++) {
+    const code = errorCode(source)
+    if (source instanceof CursorProviderError) {
+      statusCode ??= source.statusCode
+      grpcStatus ??= source.grpcStatus
+      rstCode ??= source.rstCode
+      cursorError ??= source.cursorError
+    }
+    if (source instanceof CursorTransportError) {
+      if (source.message === "GetServerConfig network request failed") {
+        reason ??= "获取服务地址时网络请求失败"
+        info.push("GetServerConfig")
+      } else if (source.message === "AvailableModels network request failed") {
+        reason ??= "获取模型列表时网络请求失败"
+        info.push("AvailableModels")
+      }
+      const offline = /^Grok Build stayed unreachable for (\d{1,6}) minutes?$/.exec(source.message)
+      if (offline) info.push(`已离线 ${offline[1]} 分钟`)
+      // These local transport timers predate structured durations. Never echo the origin.
+      const duration = /^(?:Cursor Run sent no frames for |Cursor Run stream read-idle timeout after |(?:HTTP\/2 connect to \S+|GetServerConfig|AvailableModels) timed out after |Cursor HTTP\/2 cached session ping timed out after )(\d{1,10})ms(?: — connection presumed dead)?$/.exec(source.message)
+      if (duration) {
+        waitMs = Number(duration[1])
+        reason ??= "网络连接超时"
+      }
+    }
+    if (code && !info.includes(code) && (Object.hasOwn(retryCauses, code) || Object.hasOwn(CONNECT_CODE_HTTP_STATUS, code) || TRANSIENT_NETWORK_CODES.has(code))) {
+      info.push(code)
+      reason = retryCauses[code] ?? reason ?? (TRANSIENT_NETWORK_CODES.has(code) ? "网络连接中断" : "服务端返回错误")
+    }
+    source = (source as { cause?: unknown }).cause
+  }
+  if (typeof statusCode === "number" && Number.isInteger(statusCode) && statusCode >= 400 && statusCode < 600) {
+    info.push(`HTTP ${statusCode}`)
+    reason ??= statusCode === 429 ? "请求频率或用量受限" : statusCode >= 500 ? "服务端请求失败" : "服务端拒绝请求"
+  }
+  if (typeof grpcStatus === "number" || typeof grpcStatus === "string") {
+    const grpc = String(grpcStatus).toLowerCase().replaceAll("-", "_")
+    if (/^(?:[1-9]|1[0-6])$/.test(grpc) || Object.hasOwn(CONNECT_CODE_HTTP_STATUS, grpc)) {
+      if (!info.includes(grpc)) info.push(`gRPC ${grpc}`)
+      const name = grpc === "4" ? "deadline_exceeded" : grpc === "8" ? "resource_exhausted"
+        : grpc === "13" ? "internal" : grpc === "14" ? "unavailable" : grpc
+      reason ??= retryCauses[name]
+    }
+  }
+  if (typeof rstCode === "number" && Number.isInteger(rstCode) && rstCode > 0 && rstCode <= 13) {
+    info.push(`HTTP/2 RST ${rstCode}`)
+    reason ??= rstCode === 8 ? "响应流被取消" : "响应流被重置"
+  }
+  if (typeof cursorError === "number" && Number.isInteger(cursorError) && cursorError > 0 && cursorError <= 65535) {
+    info.push(`Grok Build ${cursorError}`)
+    if (CURSOR_LIMIT_ERRORS.has(cursorError)) reason = "请求频率或用量受限"
+    else if (cursorError === 41) reason = "服务端负载过高"
+    else if (cursorError === 57) reason = "上游模型服务出错"
+  }
+  reason ??= error.origin === "transport" ? "连接中断" : error.origin === "server" ? "服务端返回错误" : "请求中断"
+  if (waitMs && waitMs <= 2_147_483_647) info.push(waitMs < 1_000 ? `${waitMs} 毫秒` : `${waitMs / 1000} 秒`)
+  return info.length ? `${reason}（${info.join("，")}）` : `${reason}，没有可识别的错误码`
+}
+
+const barrierExplanation: Record<ReplayBarrierReason, string> = {
+  "visible-text": "已有部分回复",
+  "visible-reasoning": "已有部分思考内容",
+  "visible-tool-row": "已显示工具调用记录",
+  "display-tool-lifecycle": "无法确认工具是否已执行",
+  "non-control-exec": "无法确认工具是否已执行",
+  "stateful-interaction": "无法确认新消息或操作结果是否已保存",
+  "unknown-or-malformed-frame": "收到了无法识别的响应",
+  "frame-event-overflow": "响应记录过多，无法确认最后的进度",
+}
+
+type RetryOutcome =
+  | { kind: "host"; beforeOutput: boolean }
+  | { kind: "stalled"; resumes: number }
+  | { kind: "unsafe"; attempt: number; stage: string; barrier?: ReplayBarrierReason }
+
+class CursorRetryError extends CursorProviderError {
+  constructor(message: string, cause: CursorProviderError, readonly outcome: RetryOutcome) {
+    super(message, {
+      origin: cause.origin, transient: false, replaySafe: false, ...errorDiagnostics(cause), cause,
+      ...(outcome.kind === "host" ? { hostRetryable: true } : { retryable: false }),
+    })
+  }
+}
+
+function retryMessage(error: CursorProviderError): string | undefined {
+  if (error instanceof CursorRetryExhaustedError) {
+    return `Grok Build 已尝试 ${error.attempts} 次，仍未完成请求。${retryFailureCause(error)}。请稍后再试。`
+  }
+  if (!(error instanceof CursorRetryError)) return
+  const result = error.outcome
+  if (result.kind === "host") {
+    const stage = result.beforeOutput ? "未能发起请求" : "在保存进度前中断了回复"
+    return `Grok Build ${stage}。${retryFailureCause(error)}。可自动重试。`
+  }
+  if (result.kind === "stalled") {
+    return `Grok Build 已尝试恢复 ${result.resumes} 次，仍未保存新进度。${retryFailureCause(error)}。请核对已完成的操作，再继续未完成的部分。`
+  }
+  const barrier = result.barrier
+  const detail = barrier && Object.hasOwn(barrierExplanation, barrier) ? `${barrierExplanation[barrier]}。` : ""
+  const check = !barrier || barrier === "non-control-exec" || barrier.includes("tool") ? "工具记录" : "最后的进度"
+  return `Grok Build 在${result.stage}时中断（第 ${result.attempt} 次尝试）。${retryFailureCause(error)}。${detail}为避免重复执行，已停止自动重试。请核对${check}，再继续未完成的部分。`
+}
+
 /**
  * A transient failure after the attempt showed only text or reasoning, before
  * any checkpoint of the turn. Cursor CLI sends the same action again; the host
@@ -568,18 +711,11 @@ function errorDiagnostics(cause: CursorProviderError): CursorErrorDiagnostics {
  * the user's request once.
  */
 export function hostRetryError(cause: CursorProviderError, beforeOutput = false): CursorProviderError {
-  return new CursorProviderError(
+  return new CursorRetryError(
     beforeOutput
       ? `${cause.message}; the Run could not start and the turn can be sent again`
       : `${cause.message} after visible output, before Grok Build saved a checkpoint; the turn can be sent again`,
-    {
-      origin: cause.origin,
-      transient: false,
-      replaySafe: false,
-      hostRetryable: true,
-      ...errorDiagnostics(cause),
-      cause,
-    },
+    cause, { kind: "host", beforeOutput },
   )
 }
 
@@ -588,18 +724,10 @@ export function hostRetryError(cause: CursorProviderError, beforeOutput = false)
  * but saved no checkpoint, so the turn does not repeat the same work forever.
  */
 export function noProgressResumeError(cause: CursorProviderError, resumes: number): CursorProviderError {
-  return new CursorProviderError(
+  return new CursorRetryError(
     `Grok Build Run stopped after ${resumes} resume attempts made no progress; ` +
       "send a message to continue from the last saved state",
-    {
-      origin: cause.origin,
-      transient: false,
-      replaySafe: false,
-      retryable: false,
-      code: cause.code,
-      cursorError: cause.cursorError,
-      cause,
-    },
+    cause, { kind: "stalled", resumes },
   )
 }
 
@@ -608,19 +736,17 @@ export function retrySuppressedError(
   reason: string,
   attempt: number,
   maxAttempts: number,
+  barrier?: ReplayBarrierReason,
 ): CursorProviderError {
   const subject = sanitizeHostTerminalMessage(
     cause.message.replace(/^Cursor Run stream /, "Cursor stream "),
   )
-  return new CursorProviderError(
+  const stage = reason === "while opening the Run" ? "发送请求"
+    : reason === "while opening the replacement Run" ? "重新连接"
+    : reason === "while delivering a background shell result" ? "处理后台命令结果"
+    : "接收回复"
+  return new CursorRetryError(
     `${subject} ${reason}; automatic retry unsafe (attempt ${attempt}/${maxAttempts})`,
-    {
-      origin: cause.origin,
-      transient: false,
-      replaySafe: false,
-      retryable: false,
-      ...errorDiagnostics(cause),
-      cause,
-    },
+    cause, { kind: "unsafe", attempt, stage, barrier },
   )
 }

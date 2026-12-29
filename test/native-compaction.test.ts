@@ -1019,7 +1019,7 @@ describe("compaction when the checkpoint is missing host history", () => {
     }
 
     await expect(read(importCall([user("Earlier request")]), SESSION, model({ maxAttempts: 4, baseDelayMs: 1 })))
-      .rejects.toThrow("2 resume attempts made no progress")
+      .rejects.toThrow("已尝试恢复 2 次，仍未保存新进度")
     expect(runs).toHaveLength(3)
     const conversationId = runs[0]!.request.conversation_id
     for (const { request } of runs.slice(1)) {
@@ -1166,7 +1166,7 @@ describe("compaction when the checkpoint is missing host history", () => {
   })
 
   it.each([
-    { cut: "reset" as const, reason: "automatic retry unsafe" },
+    { cut: "reset" as const, reason: "已停止自动重试" },
     { cut: { code: "permission_denied" }, reason: "permission_denied" },
   ])("never replays an ordinary turn whose upload was cut (%p)", async ({ cut, reason }) => {
     script = (run, message) => answer(run, message)
@@ -1573,7 +1573,7 @@ describe("compaction when the checkpoint is missing host history", () => {
       const withId = mode === "cut-after-message-id"
       const failed = read({ prompt: [summaryCopy()], tools }, SESSION, model({ maxAttempts: withId ? 3 : 2 }))
       if (withId) await expect(failed).rejects.toMatchObject({ isRetryable: true, responseHeaders: { "x-should-retry": "true" } })
-      else await expect(failed).rejects.toThrow("failed after 2 attempts")
+      else await expect(failed).rejects.toThrow("已尝试 2 次")
       expect(runs).toHaveLength(4)
       await read({ prompt: [summaryCopy(), ...followUp], tools })
       expect(runs).toHaveLength(5)
