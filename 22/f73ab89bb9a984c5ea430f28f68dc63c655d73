@@ -1,0 +1,19 @@
+quotas/lib/providers.mjs
+  s_8c0220e7022a9d::t_4c0a96a12e7bcb 35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "22f73ab89bb9a984c5ea430f28f68dc63c655d73",
+  "prompts": {},
+  "sessions": {
+    "s_8c0220e7022a9d": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d3fd1eab8ffdgUqipQgZ6fHePc",
+        "model": "GLM-5.3"
+      },
+      "human_author": "wangcy33 <wangcy33@lenovo.com>"
+    }
+  }
+}
