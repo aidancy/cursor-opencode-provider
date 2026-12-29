@@ -1,0 +1,38 @@
+CHANGELOG.md
+  h_89b23db254f257 5-8
+quotas/lib/accounts.mjs
+  h_89b23db254f257 4,243-246,250,262
+quotas/checks/accounts.mjs
+  h_89b23db254f257 32,46,78,230-245
+quotas/checks/server.mjs
+  h_89b23db254f257 45,50,56,64,71-73,75,97-100,103-135
+  s_8c0220e7022a9d::t_22ac937e5924d6 101-102
+quotas/lib/providers.mjs
+  h_89b23db254f257 34-49,192-195
+quotas/server.js
+  h_89b23db254f257 12,28
+quotas/checks/providers.mjs
+  s_8c0220e7022a9d::t_a4adceece8c861 172-173
+  h_89b23db254f257 168-171,174-190
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7670dc3134e36bcac392f5cb6385b404d74e36d7",
+  "prompts": {},
+  "humans": {
+    "h_89b23db254f257": {
+      "author": "wangcy33 <wangcy33@lenovo.com>"
+    }
+  },
+  "sessions": {
+    "s_8c0220e7022a9d": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d3fd1eab8ffdgUqipQgZ6fHePc",
+        "model": "GLM-5.3"
+      },
+      "human_author": "wangcy33 <wangcy33@lenovo.com>"
+    }
+  }
+}
